@@ -1,4 +1,4 @@
-const CACHE_NAME = 'peakmatcher-shell-v18';
+const CACHE_NAME = 'peakmatcher-shell-v19';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -14,7 +14,6 @@ const SHELL_ASSETS = [
   './src/renderer.js',
   './src/celestial.js',
   './src/horizon-worker.js',
-  './src/presets.js',
 ];
 
 self.addEventListener('install', (event) => {

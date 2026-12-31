@@ -140,6 +140,8 @@ html, body {
 }
 
 .dot.ok { background: var(--ok); }
+.dot.warn { background: #d9820b; box-shadow: 0 0 0 3px rgba(217, 130, 11, 0.22); }
+.dot.bad { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .dot.live { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 
 /* Bottom floating bar */
@@ -494,6 +496,17 @@ html, body {
   cursor: pointer;
 }
 
+.location-summary.warn-pill {
+  border-color: var(--accent);
+}
+
+.loc-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .loc-title {
   font-size: 12.5px;
   font-weight: 600;
@@ -527,7 +540,9 @@ html, body {
   z-index: 25;
   pointer-events: none;
   transition: opacity 0.25s ease;
-  white-space: nowrap;
+  max-width: calc(100vw - 24px);
+  text-align: center;
+  line-height: 1.35;
 }
 
 .status-toast.hidden {
@@ -592,39 +607,6 @@ html, body {
   letter-spacing: 0.08em;
   color: var(--ink-muted);
   margin: 16px 0 8px;
-}
-
-.preset-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.preset-btn {
-  text-align: left;
-  padding: 10px 11px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--ink);
-  cursor: pointer;
-}
-
-.preset-btn:active {
-  background: var(--accent-soft);
-}
-
-.preset-btn strong {
-  display: block;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.preset-btn span {
-  display: block;
-  font-size: 11px;
-  color: var(--ink-muted);
-  margin-top: 2px;
 }
 
 .btn-row {
@@ -725,4 +707,173 @@ html, body {
   font-size: 11px;
   color: var(--ink-muted);
   line-height: 1.45;
+}
+
+.warning-banner {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.warning-banner.hidden {
+  display: none;
+}
+
+.net-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.net-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  color: var(--ink);
+}
+
+.net-badge.wifi {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.net-badge.cellular {
+  border-color: var(--pin);
+  color: var(--pin);
+  background: var(--pin-soft);
+}
+
+.net-badge.offline {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.pack-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pack-card.installed {
+  border-color: var(--ok);
+}
+
+.pack-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pack-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.pack-size {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.pack-desc {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+}
+
+.pack-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.pack-status {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.pack-status.ok {
+  color: var(--ok);
+}
+
+.pack-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pack-btn.primary {
+  background: var(--ink);
+  color: var(--bg);
+  border-color: var(--ink);
+}
+
+.btn.danger-outline {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 380px;
+  background: var(--surface-solid);
+  border-radius: 16px;
+  padding: 18px;
+  box-shadow: var(--shadow);
+  border: 1px solid var(--border);
+}
+
+.modal-title {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.modal-body {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+}
+
+.modal-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }

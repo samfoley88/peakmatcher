@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Global offline data builder for PeakMatcher SPWA.
   Downloads Copernicus DEM GLO-30 (30m) GeoTIFF tiles from AWS S3 Open Data and
@@ -654,10 +654,21 @@ out center tags;
         $isTown = ($t.place -eq 'town')
 
         $built = if ($t.start_date) { ([string]$t.start_date).Trim() } else { "" }
+        # Physical tower/structure height above ground (adds onto DEM elevation)
         $structHeight = 0
-        if ($t.height -and ([string]$t.height) -match '(\d+(?:\.\d+)?)') {
-            $sh = [int][Math]::Round([double]$Matches[1])
-            if ($sh -ge 3 -and $sh -le 1000) { $structHeight = $sh }
+        foreach ($hc in @($t.height, $t.'seamark:landmark:height')) {
+            if ($hc -and ([string]$hc) -match '(\d+(?:\.\d+)?)') {
+                $sh = [int][Math]::Round([double]$Matches[1])
+                if ($sh -gt $structHeight -and $sh -le 1000) { $structHeight = $sh }
+            }
+        }
+        # Seamark light focal elevation above sea level (MHW) — already includes cliff/base height
+        $focalEle = 0
+        foreach ($fc in @($t.'seamark:light:height', $t.'seamark:light:2:height', $t.'seamark:light:1:height')) {
+            if ($fc -and ([string]$fc) -match '(\d+(?:\.\d+)?)') {
+                $fe = [int][Math]::Round([double]$Matches[1])
+                if ($fe -gt $focalEle -and $fe -le 1000) { $focalEle = $fe }
+            }
         }
         $pop = 0
         if ($t.population -and ([string]$t.population) -match '(\d[\d,\.]*)') {
@@ -683,6 +694,7 @@ out center tags;
             wikidata     = $wikidataId
             built        = $built
             structHeight = $structHeight
+            focalEle     = $focalEle
             pop          = $pop
             op           = $op
             altName      = $altName
@@ -796,6 +808,7 @@ out center tags;
             wikidata     = ""
             built        = ""
             structHeight = 0
+            focalEle     = 0
             pop          = 0
             op           = ""
             altName      = ""
@@ -808,9 +821,11 @@ out center tags;
     $gnZip.Dispose()
     Write-Host "  Extracted $gnCount GeoNames terrain/coastal features ($($gnPopMap.Count) populated places indexed). Deduplicating..."
 
-    # Deduplicate overlapping OSM + GeoNames features (within ~750m with matching normalized name)
+    # Deduplicate overlapping OSM + GeoNames features (within ~750m with matching normalized name,
+    # plus lighthouse alias collapsing like "Eddystone Rocks Light" -> "Eddystone Lighthouse" within 400m)
     $deduped = New-Object System.Collections.ArrayList
     $nameIndex = New-Object 'System.Collections.Generic.Dictionary[string,System.Collections.ArrayList]'
+    $lighthouseIndex = New-Object System.Collections.ArrayList
 
     foreach ($f in $rawFeatures) {
         $norm = Normalize-FeatureName $f.name
@@ -828,6 +843,18 @@ out center tags;
             }
         }
 
+        # Collapse GeoNames "... Light" aliases onto an existing OSM "... Lighthouse" at the exact same spot
+        if (-not $matched -and $f.sub -eq 'lighthouse') {
+            foreach ($lh in $lighthouseIndex) {
+                $dLat = ($f.lat - $lh.lat) * 111.32
+                $dLon = ($f.lon - $lh.lon) * 111.32 * [Math]::Cos($f.lat * [Math]::PI / 180.0)
+                if ([Math]::Sqrt($dLat * $dLat + $dLon * $dLon) -lt 0.35) {
+                    $matched = $lh
+                    break
+                }
+            }
+        }
+
         if ($matched) {
             if ([double]::IsNaN($matched.ele) -and -not [double]::IsNaN($f.ele)) { $matched.ele = $f.ele }
             if ($f.cat -lt $matched.cat) { $matched.cat = $f.cat }
@@ -836,7 +863,7 @@ out center tags;
             if (-not $matched.wikiTitle -and $f.wikiTitle) { $matched.wikiTitle = $f.wikiTitle }
             if (-not $matched.wikidata -and $f.wikidata) { $matched.wikidata = $f.wikidata }
             if (-not $matched.built -and $f.built) { $matched.built = $f.built }
-            if ($matched.structHeight -eq 0 -and $f.structHeight -gt 0) { $matched.structHeight = $f.structHeight }
+            if ($f.structHeight -gt $matched.structHeight) { $matched.structHeight = $f.structHeight }
             if ($matched.pop -eq 0 -and $f.pop -gt 0) { $matched.pop = $f.pop }
             if (-not $matched.op -and $f.op) { $matched.op = $f.op }
             if (-not $matched.altName -and $f.altName) { $matched.altName = $f.altName }
@@ -857,6 +884,7 @@ out center tags;
         }
 
         [void]$deduped.Add($f)
+        if ($f.sub -eq 'lighthouse') { [void]$lighthouseIndex.Add($f) }
         if (-not $nameIndex.ContainsKey($norm)) {
             $nameIndex[$norm] = New-Object System.Collections.ArrayList
         }
@@ -1002,6 +1030,16 @@ out center tags;
             continue
         }
         if ($finalEle -lt 0) { $finalEle = 0 }
+        # For lighthouses & towers, include physical tower height above base terrain/sea level,
+        # or seamark focal elevation above sea level (without double-counting cliff DEM height).
+        if ($f.cat -eq 4) {
+            if ($f.structHeight -gt 0) {
+                $baseEle = if (-not [double]::IsNaN($demEle)) { [Math]::Max(0.0, $demEle) } else { 0.0 }
+                $topEle = $baseEle + $f.structHeight
+                if ($topEle -gt $finalEle) { $finalEle = $topEle }
+            }
+            if ($f.focalEle -gt $finalEle) { $finalEle = $f.focalEle }
+        }
 
         $promScore = if (-not [double]::IsNaN($f.prom)) { $f.prom * 1.5 } else { $relief * 0.7 + [Math]::Max(-50.0, $dominance) * 1.0 }
         $wikiBonus = if ($f.wiki) { 75.0 } else { 0.0 }
@@ -1011,7 +1049,7 @@ out center tags;
             1 { 85.0 }
             2 { 135.0 }
             3 { 140.0 }
-            4 { 115.0 }
+            4 { if ($f.sub -eq 'lighthouse') { 170.0 } else { 115.0 } }
             5 { 65.0 }
             6 { if ($f.isTown) { 105.0 } else { 60.0 } }
             default { 50.0 }
@@ -1103,16 +1141,45 @@ out center tags;
     Write-Host ("Packed {0} named features ({1} with offline descriptions) into {2:N1} KB ({3})" -f $peakCount, $withDescCount, ($peaksBytes / 1KB), $peaksGzPath)
 }
 
-# Write global tile manifest
+# Build regional pack catalog (supports multi-pack selective download + shared tile deduplication)
+$tileMap = @{}
+foreach ($mt in $manifestTiles) { $tileMap[$mt.id] = $mt }
+
+$packs = @()
+# If Devon core tiles exist, expose a compact mobile-friendly Core pack alongside the full region pack
+$coreIds = @('N50W005', 'N50W004') | Where-Object { $tileMap.ContainsKey($_) }
+if ($coreIds.Count -eq 2 -and $manifestTiles.Count -gt 2) {
+    $coreBytes = $peaksBytes
+    foreach ($cid in $coreIds) { $coreBytes += $tileMap[$cid].bytes }
+    $packs += [ordered]@{
+        id          = "plymouth-dartmoor"
+        name        = "Plymouth & Dartmoor Core"
+        description = "Plymouth Sound, Dartmoor, South Hams, Torbay & Exeter (30m)"
+        tileIds     = $coreIds
+        bytes       = $coreBytes
+        recommended = $false
+    }
+}
+$packs += [ordered]@{
+    id          = "region-full"
+    name        = $RegionName
+    description = "Full 30m terrain & horizon coverage across all $($manifestTiles.Count) tiles + $peakCount features"
+    tileIds     = @($manifestTiles | ForEach-Object { $_.id })
+    bytes       = $totalDemBytes + $peaksBytes
+    recommended = $true
+}
+
+# Write global tile & pack manifest (v2, backwards-compatible with v1)
 $manifest = [ordered]@{
-    schema       = "peakmatcher-manifest-v1"
+    schema       = "peakmatcher-manifest-v2"
     generatedUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     region       = $RegionName
     demSource    = "Copernicus DEM GLO-30 (ESA/Airbus)"
-    peaksSource  = "OpenStreetMap (ODbL) + GeoNames (CC BY 4.0)"
+    peaksSource  = "OpenStreetMap (ODbL) + GeoNames (CC BY 4.0) + Wikipedia/Wikidata (CC BY-SA 4.0)"
     downsample   = $Downsample
     bbox         = [ordered]@{ minLat = $MinLat; maxLat = $MaxLat; minLon = $MinLon; maxLon = $MaxLon }
     peaks        = [ordered]@{ file = "data/peaks.json.gz"; count = $peakCount; bytes = $peaksBytes }
+    packs        = $packs
     tiles        = $manifestTiles
     totalBytes   = $totalDemBytes + $peaksBytes
 }

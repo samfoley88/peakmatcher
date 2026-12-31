@@ -693,7 +693,16 @@ export class PanoramaRenderer {
       const proxBoost = 320.0 / (1.0 + distKm / rangeScaleKm);
       const skylineBoost = onActiveHorizon ? 220.0 : 0.0;
       const hiddenPenalty = p.occluded ? -125.0 : 0.0;
-      const catBias = cat <= 3 ? 65 : cat === 4 ? 45 : cat === 6 ? -15 : -35;
+      const catBias =
+        cat === 4 && p.meta && p.meta.s === 'lighthouse'
+          ? 70
+          : cat <= 3
+            ? 65
+            : cat === 4
+              ? 45
+              : cat === 6
+                ? -15
+                : -35;
       const dynamicScore = isSelected
         ? 1e9
         : isPinned

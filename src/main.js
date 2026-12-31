@@ -1,18 +1,91 @@
-import { OfflineDatastore } from './datastore.js';
+import { OfflineDatastore, getNetworkInfo, formatBytesMb } from './datastore.js';
 import { CompassController } from './compass.js';
 import { PanoramaRenderer, formatCardinal, formatDistance, CATEGORY_NAMES, featurePinId } from './renderer.js';
 import { getCelestialPositions } from './celestial.js';
-import { DEVON_PRESETS } from './presets.js';
 
 const M_PER_MILE = 1609.344;
-const DIST_CYCLE_KM = [null, 5, 10, 20, 40, 95]; // null = Auto from observer height
+const DIST_CYCLE_KM = [null, 5, 10, 20, 40, 95];
 const DIST_CYCLE_MI = [null, 3, 6, 12, 25, 59];
-// Configurable Min Distance slider stops (meters): allows showing items right next to you (0m = ~25m+) or filtering foreground out
 const MIN_DIST_STEPS_M = [0, 50, 100, 250, 500, 1000, 2000, 5000, 10000];
 
-const SETTINGS_KEY = 'peakmatcher-settings-v2';
-const LEGACY_SETTINGS_KEY = 'peakmatcher-settings-v1';
+const SETTINGS_KEY = 'peakmatcher-settings-v3';
+const LEGACY_KEYS = ['peakmatcher-settings-v2', 'peakmatcher-settings-v1'];
 const PINS_KEY = 'peakmatcher-pins-v1';
+const LAST_GPS_KEY = 'peakmatcher-last-gps-v1';
+
+// Fallback starting point before first-ever GPS lock completes (Plymouth Sound)
+const FALLBACK_COORDS = { lat: 50.3646, lon: -4.1422, name: 'Waiting for GPS…' };
+
+const DEFAULT_SETTINGS = {
+  distUnit: 'km',
+  showHidden: false,
+  autoRange: true,
+  minDistM: 0,
+  maxDistM: 22000,
+  fovDeg: 55,
+  calibrationOffsetDeg: 0,
+  eyeHeightM: 2,
+  reliefMode: 'relative',
+  theme: 'light',
+};
+
+function loadSettings() {
+  try {
+    let raw = localStorage.getItem(SETTINGS_KEY);
+    let migrated = false;
+    if (!raw) {
+      for (const k of LEGACY_KEYS) {
+        const legacy = localStorage.getItem(k);
+        if (legacy) {
+          raw = legacy;
+          migrated = true;
+          break;
+        }
+      }
+    }
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    const parsed = JSON.parse(raw);
+    const rawFov = typeof parsed.fovDeg === 'number' ? parsed.fovDeg : DEFAULT_SETTINGS.fovDeg;
+    // Adopt new 55° default if migrating from previous 48° or 62° defaults
+    const fovDeg = migrated && (rawFov === 48 || rawFov === 62)
+      ? DEFAULT_SETTINGS.fovDeg
+      : Math.max(28, Math.min(110, rawFov));
+
+    return {
+      distUnit: parsed.distUnit === 'mi' ? 'mi' : 'km',
+      showHidden: Boolean(parsed.showHidden),
+      autoRange: typeof parsed.autoRange === 'boolean' ? parsed.autoRange : true,
+      minDistM: typeof parsed.minDistM === 'number' ? Math.max(0, Math.min(10000, parsed.minDistM)) : 0,
+      maxDistM: typeof parsed.maxDistM === 'number' ? Math.max(1000, Math.min(95000, parsed.maxDistM)) : 22000,
+      fovDeg,
+      calibrationOffsetDeg:
+        typeof parsed.calibrationOffsetDeg === 'number'
+          ? Math.max(-90, Math.min(90, parsed.calibrationOffsetDeg))
+          : 0,
+      eyeHeightM: typeof parsed.eyeHeightM === 'number' ? Math.max(2, Math.min(100, parsed.eyeHeightM)) : 2,
+      reliefMode: parsed.reliefMode === 'true' ? 'true' : 'relative',
+      theme: parsed.theme === 'dark' ? 'dark' : 'light',
+    };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function loadLastGps() {
+  try {
+    const raw = localStorage.getItem(LAST_GPS_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (typeof obj.lat === 'number' && typeof obj.lon === 'number') return obj;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function saveLastGps(lat, lon, accuracyM) {
+  try {
+    localStorage.setItem(LAST_GPS_KEY, JSON.stringify({ lat, lon, accuracyM, savedAt: Date.now() }));
+  } catch { /* ignore */ }
+}
 
 function loadPins() {
   const map = new Map();
@@ -40,60 +113,36 @@ function loadPins() {
 }
 
 const pinnedMap = loadPins();
-
 function savePins() {
   try {
     localStorage.setItem(PINS_KEY, JSON.stringify([...pinnedMap.values()]));
   } catch { /* ignore */ }
 }
-const DEFAULT_SETTINGS = {
-  distUnit: 'km',
-  showHidden: false,
-  autoRange: true,
-  minDistM: 0,
-  maxDistM: 22000,
-  fovDeg: 48, // Portrait smartphone camera horizontal FOV (~45–50°)
-  calibrationOffsetDeg: 0,
-  eyeHeightM: 2,
-  reliefMode: 'relative', // 'relative' (auto >=25% canvas height) | 'true' (1:1 optical)
-  theme: 'light',
+
+const initialSettings = loadSettings();
+const savedGps = loadLastGps();
+
+const state = {
+  lat: savedGps ? savedGps.lat : FALLBACK_COORDS.lat,
+  lon: savedGps ? savedGps.lon : FALLBACK_COORDS.lon,
+  locationName: savedGps ? 'Last GPS' : FALLBACK_COORDS.name,
+  locationSource: savedGps ? 'gps' : 'fallback',
+  gpsAccuracyM: savedGps?.accuracyM ?? null,
+  eyeHeightM: initialSettings.eyeHeightM,
+  headingDeg: 180,
+  pitchDeg: 0,
+  fovDeg: initialSettings.fovDeg,
+  reliefMode: initialSettings.reliefMode,
+  distUnit: initialSettings.distUnit,
+  showHidden: initialSettings.showHidden,
+  autoRange: initialSettings.autoRange,
+  minDistM: initialSettings.minDistM,
+  maxDistM: initialSettings.maxDistM,
+  compassActive: false,
+  theme: initialSettings.theme,
+  selectedPeak: null,
+  lastCompute: null,
 };
-
-function loadSettings() {
-  try {
-    let raw = localStorage.getItem(SETTINGS_KEY);
-    let migratedFromV1 = false;
-    if (!raw) {
-      raw = localStorage.getItem(LEGACY_SETTINGS_KEY);
-      migratedFromV1 = Boolean(raw);
-    }
-    if (!raw) return { ...DEFAULT_SETTINGS };
-    const parsed = JSON.parse(raw);
-    // When migrating from v1, adopt new 48° camera default if user hadn't customized away from old 62° default
-    const rawFov = typeof parsed.fovDeg === 'number' ? parsed.fovDeg : DEFAULT_SETTINGS.fovDeg;
-    const fovDeg = migratedFromV1 && rawFov === 62
-      ? DEFAULT_SETTINGS.fovDeg
-      : Math.max(28, Math.min(110, rawFov));
-
-    return {
-      distUnit: parsed.distUnit === 'mi' ? 'mi' : 'km',
-      showHidden: Boolean(parsed.showHidden),
-      autoRange: typeof parsed.autoRange === 'boolean' ? parsed.autoRange : true,
-      minDistM: typeof parsed.minDistM === 'number' ? Math.max(0, Math.min(10000, parsed.minDistM)) : 0,
-      maxDistM: typeof parsed.maxDistM === 'number' ? Math.max(1000, Math.min(95000, parsed.maxDistM)) : 22000,
-      fovDeg,
-      calibrationOffsetDeg:
-        typeof parsed.calibrationOffsetDeg === 'number'
-          ? Math.max(-90, Math.min(90, parsed.calibrationOffsetDeg))
-          : 0,
-      eyeHeightM: typeof parsed.eyeHeightM === 'number' ? Math.max(2, Math.min(100, parsed.eyeHeightM)) : 2,
-      reliefMode: parsed.reliefMode === 'true' ? 'true' : 'relative',
-      theme: parsed.theme === 'dark' ? 'dark' : 'light',
-    };
-  } catch {
-    return { ...DEFAULT_SETTINGS };
-  }
-}
 
 function saveSettings() {
   try {
@@ -110,33 +159,8 @@ function saveSettings() {
       theme: state.theme,
     };
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(payload));
-  } catch {
-    // Ignore storage errors (private mode, etc.)
-  }
+  } catch { /* ignore */ }
 }
-
-const initialSettings = loadSettings();
-
-const state = {
-  lat: DEVON_PRESETS[0].lat,
-  lon: DEVON_PRESETS[0].lon,
-  locationName: DEVON_PRESETS[0].name,
-  locationSource: 'preset',
-  eyeHeightM: initialSettings.eyeHeightM,
-  headingDeg: DEVON_PRESETS[0].initialBearing,
-  pitchDeg: 0,
-  fovDeg: initialSettings.fovDeg,
-  reliefMode: initialSettings.reliefMode,
-  distUnit: initialSettings.distUnit,
-  showHidden: initialSettings.showHidden,
-  autoRange: initialSettings.autoRange,
-  minDistM: initialSettings.minDistM,
-  maxDistM: initialSettings.maxDistM,
-  compassActive: false,
-  theme: initialSettings.theme,
-  selectedPeak: null,
-  lastCompute: null,
-};
 
 // DOM references
 const canvas = document.getElementById('horizon-canvas');
@@ -149,9 +173,12 @@ const searchBtn = document.getElementById('search-btn');
 const reliefBtn = document.getElementById('relief-btn');
 const themeBtn = document.getElementById('theme-btn');
 const locSummary = document.getElementById('location-summary');
+const locDot = document.getElementById('loc-dot');
 const locTitle = document.getElementById('loc-title');
 const locSub = document.getElementById('loc-sub');
 const statusToast = document.getElementById('status-toast');
+
+// Selected feature card
 const selectedCard = document.getElementById('selected-card');
 const selectedName = document.getElementById('selected-name');
 const selectedMeta = document.getElementById('selected-meta');
@@ -167,7 +194,7 @@ const selectedCoords = document.getElementById('selected-coords');
 const selectedWikiLink = document.getElementById('selected-wiki-link');
 const selectedClose = document.getElementById('selected-close');
 
-// Search & Favourites sheet controls
+// Search & Favourites sheet
 const searchBackdrop = document.getElementById('search-backdrop');
 const searchClose = document.getElementById('search-close');
 const searchInput = document.getElementById('search-input');
@@ -175,22 +202,22 @@ const searchClear = document.getElementById('search-clear');
 const searchStatus = document.getElementById('search-status');
 const searchList = document.getElementById('search-list');
 
-// Sheet controls
+// Settings & Offline Data sheet
 const sheetBackdrop = document.getElementById('sheet-backdrop');
 const sheetClose = document.getElementById('sheet-close');
-const presetGrid = document.getElementById('preset-grid');
+const gpsWarningBanner = document.getElementById('gps-warning-banner');
 const sheetGpsBtn = document.getElementById('sheet-gps-btn');
 const sheetCoordsBtn = document.getElementById('sheet-coords-btn');
 const sheetCoordsMenu = document.getElementById('sheet-coords-menu');
 const sheetMapsLink = document.getElementById('sheet-maps-link');
 const sheetCopyBtn = document.getElementById('sheet-copy-btn');
+const latInput = document.getElementById('lat-input');
+const lonInput = document.getElementById('lon-input');
+const coordGoBtn = document.getElementById('coord-go-btn');
 const unitKmBtn = document.getElementById('unit-km-btn');
 const unitMiBtn = document.getElementById('unit-mi-btn');
 const losVisibleBtn = document.getElementById('los-visible-btn');
 const losHiddenBtn = document.getElementById('los-hidden-btn');
-const latInput = document.getElementById('lat-input');
-const lonInput = document.getElementById('lon-input');
-const coordGoBtn = document.getElementById('coord-go-btn');
 const minDistSlider = document.getElementById('min-dist-slider');
 const minDistVal = document.getElementById('min-dist-val');
 const distSlider = document.getElementById('dist-slider');
@@ -205,10 +232,22 @@ const eyeSlider = document.getElementById('eye-slider');
 const eyeVal = document.getElementById('eye-val');
 const resetSettingsBtn = document.getElementById('reset-settings-btn');
 const installAppBtn = document.getElementById('install-app-btn');
+const netBadge = document.getElementById('net-badge');
+const storageBadge = document.getElementById('storage-badge');
 const datastoreInfo = document.getElementById('datastore-info');
 const datastoreProgress = document.getElementById('datastore-progress');
-const syncBtn = document.getElementById('sync-btn');
+const packList = document.getElementById('pack-list');
+const clearDataBtn = document.getElementById('clear-data-btn');
 
+// Mobile-data download confirmation modal
+const downloadModal = document.getElementById('download-modal');
+const dlModalTitle = document.getElementById('dl-modal-title');
+const dlModalBody = document.getElementById('dl-modal-body');
+const dlConfirmBtn = document.getElementById('dl-confirm-btn');
+const dlAltBtn = document.getElementById('dl-alt-btn');
+const dlCancelBtn = document.getElementById('dl-cancel-btn');
+
+// Core modules
 const datastore = new OfflineDatastore();
 const renderer = new PanoramaRenderer(canvas);
 const worker = new Worker('./src/horizon-worker.js');
@@ -238,7 +277,7 @@ function showToast(text, persist = false) {
   statusToast.classList.remove('hidden');
   clearTimeout(toastTimer);
   if (!persist) {
-    toastTimer = setTimeout(() => statusToast.classList.add('hidden'), 2600);
+    toastTimer = setTimeout(() => statusToast.classList.add('hidden'), 3000);
   }
 }
 
@@ -249,7 +288,7 @@ const compass = new CompassController({
     state.pitchDeg = 0;
   },
   onStatus: (text) => {
-    if (text && text !== 'Manual pan') showToast(text);
+    if (text && text !== 'Manual pan' && !text.startsWith('Listening')) showToast(text);
   },
 });
 
@@ -322,7 +361,6 @@ async function copyCoordsToClipboard(lat, lon) {
     }
     showToast(`Copied ${text}`);
   } catch {
-    // Fallback for older mobile WebViews / non-clipboard contexts
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.style.position = 'fixed';
@@ -353,7 +391,7 @@ function setShowHidden(show) {
   saveSettings();
   losVisibleBtn.classList.toggle('active', !state.showHidden);
   losHiddenBtn.classList.toggle('active', state.showHidden);
-  if (!state.showHidden && state.selectedPeak?.occluded) {
+  if (!state.showHidden && state.selectedPeak?.occluded && !pinnedMap.has(featurePinId(state.selectedPeak))) {
     selectPeak(null);
   }
   updateLocationHud();
@@ -398,19 +436,21 @@ function resetAllSettings() {
   compass.setCalibrationOffset(DEFAULT_SETTINGS.calibrationOffsetDeg);
   try {
     localStorage.removeItem(SETTINGS_KEY);
-    localStorage.removeItem(LEGACY_SETTINGS_KEY);
+    for (const k of LEGACY_KEYS) localStorage.removeItem(k);
   } catch { /* ignore */ }
   syncSettingsControls();
   updateLocationHud();
   if (state.selectedPeak) {
-    if (state.selectedPeak.occluded && !state.showHidden) selectPeak(null);
-    else selectPeak(state.selectedPeak);
+    if (state.selectedPeak.occluded && !state.showHidden && !pinnedMap.has(featurePinId(state.selectedPeak))) {
+      selectPeak(null);
+    } else {
+      selectPeak(state.selectedPeak);
+    }
   }
   if (eyeChanged) recomputeHorizon();
   showToast('Settings reset to defaults');
 }
 
-// Build native map link: Android uses geo: URI to open the system app chooser (Google Maps, OsmAnd, Organic Maps, etc.)
 function buildMapsHref(lat, lon, label) {
   const la = lat.toFixed(5);
   const lo = lon.toFixed(5);
@@ -438,7 +478,39 @@ function applyMapsLink(anchor, lat, lon, label) {
   else anchor.removeAttribute('target');
 }
 
+// Flag low-precision / Approximate GPS clearly on both the main HUD pill and bottom sheet
+function updateLocationAccuracyFlags() {
+  const acc = state.gpsAccuracyM;
+  const isGps = state.locationSource === 'gps' && typeof acc === 'number';
+
+  if (isGps && acc >= 250) {
+    locDot.className = 'dot bad';
+    locSummary.classList.add('warn-pill');
+    gpsWarningBanner.innerHTML =
+      `<strong>⚠ Approximate location (±${Math.round(acc)} m)</strong><br>` +
+      `Android Chrome is supplying coarse location data, which shifts your position and terrain height. ` +
+      `Enable <strong>Use precise location</strong> in <em>Android Settings → Apps → Chrome → Permissions → Location</em>, then tap <strong>Refresh GPS</strong>.`;
+    gpsWarningBanner.classList.remove('hidden');
+  } else if (isGps && acc > 50) {
+    locDot.className = 'dot warn';
+    locSummary.classList.remove('warn-pill');
+    gpsWarningBanner.innerHTML =
+      `<strong>Low GPS precision (±${Math.round(acc)} m)</strong><br>` +
+      `Waiting for a tighter satellite lock. Step into clearer sky if the skyline looks slightly offset.`;
+    gpsWarningBanner.classList.remove('hidden');
+  } else if (isGps) {
+    locDot.className = 'dot ok';
+    locSummary.classList.remove('warn-pill');
+    gpsWarningBanner.classList.add('hidden');
+  } else {
+    locDot.className = 'dot';
+    locSummary.classList.remove('warn-pill');
+    gpsWarningBanner.classList.add('hidden');
+  }
+}
+
 function updateLocationHud() {
+  updateLocationAccuracyFlags();
   locTitle.textContent = state.locationName;
   const elevPart = state.lastCompute ? `${state.lastCompute.obsEle}m` : '…';
   const countInRange = getVisibleCountInRange();
@@ -455,7 +527,7 @@ function updateSelectedPinControls(peak) {
   if (pin) {
     selectedPinBtn.textContent = '★ Pinned';
     selectedPinBtn.classList.add('pinned');
-    selectedPinLabelBtn.textContent = pin.alwaysShowName ? 'Name: Always' : 'Name: Dot only';
+    selectedPinLabelBtn.textContent = pin.alwaysShowName ? 'Show: Always' : 'Show: Dot';
     selectedPinLabelBtn.classList.toggle('pinned', pin.alwaysShowName);
     selectedPinLabelBtn.classList.remove('hidden');
   } else {
@@ -497,7 +569,7 @@ function togglePinAlwaysLabel(id) {
   if (state.selectedPeak && featurePinId(state.selectedPeak) === id) {
     updateSelectedPinControls(state.selectedPeak);
   }
-  showToast(pin.alwaysShowName ? `${pin.name}: always showing name` : `${pin.name}: highlighted dot only`);
+  showToast(pin.alwaysShowName ? `${pin.name}: Show Always` : `${pin.name}: Show Dot only`);
 }
 
 function selectPeak(peak) {
@@ -520,13 +592,12 @@ function selectPeak(peak) {
     relDiff !== null && (peak.cat ?? 0) <= 3
       ? ` (${relDiff >= 0 ? '+' : '−'}${Math.abs(relDiff)}m)`
       : '';
-  const elePart = (peak.cat ?? 0) <= 3 && peak.ele > 4 ? `${peak.ele}m${relStr} · ` : '';
-
+  const elePart = (peak.cat ?? 0) <= 4 && peak.ele > 4 ? `${peak.ele}m${relStr} · ` : '';
   const losTag = peak.occluded ? ' · behind ridge' : peak.onSkyline ? ' · skyline' : '';
+
   selectedName.textContent = peak.name;
   selectedMeta.textContent = `${typeLabel} · ${elePart}${distStr} · ${String(brg).padStart(3, '0')}° ${formatCardinal(brg)}${losTag}`;
 
-  // Extra structured facts (built year, structure height, population, operator, alt name, viewpoint)
   const facts = [];
   if (m.b) facts.push(`Built ${m.b}`);
   if (m.h) facts.push(`${m.h}m tall`);
@@ -542,7 +613,6 @@ function selectPeak(peak) {
     selectedFacts.classList.add('hidden');
   }
 
-  // Offline 1-sentence Wikipedia/Wikidata summary
   if (m.d) {
     selectedDesc.textContent = m.d;
     selectedDesc.classList.remove('hidden');
@@ -551,7 +621,6 @@ function selectPeak(peak) {
     selectedDesc.classList.add('hidden');
   }
 
-  // Collapse coords action menu when selecting a new feature; click coords pill to pick Maps vs Copy
   selectedCoordsMenu.classList.add('hidden');
   if (typeof peak.lat === 'number' && typeof peak.lon === 'number') {
     applyMapsLink(selectedMapsLink, peak.lat, peak.lon, peak.name);
@@ -561,7 +630,6 @@ function selectPeak(peak) {
     selectedCoordsBtn.classList.add('hidden');
   }
 
-  // Online Wikipedia article link if available
   if (m.w) {
     selectedWikiLink.href = `https://en.wikipedia.org/wiki/${encodeURIComponent(m.w.replace(/ /g, '_'))}`;
     selectedWikiLink.classList.remove('hidden');
@@ -572,27 +640,26 @@ function selectPeak(peak) {
   selectedCard.classList.remove('hidden');
 }
 
+// Compute horizon from cached offline tiles only (never triggers stealth mobile-data fetches)
+let datastoreReady = false;
 let computeNonce = 0;
 async function recomputeHorizon() {
   const myNonce = ++computeNonce;
   compass.setLocation(state.lat, state.lon);
   updateLocationHud();
-  showToast('Computing 360° horizon…', true);
+  if (!datastoreReady) return;
 
   try {
-    const tiles = datastore.getRelevantTileInfos(state.lat, state.lon, 95);
-    if (tiles.length === 0) {
-      showToast('Outside downloaded terrain region (currently Devon / SW UK)');
-    } else {
+    const tiles = await datastore.getCachedRelevantTileInfos(state.lat, state.lon, 95);
+    if (tiles.length > 0) {
       const { missing } = await callWorker({
         type: 'hasTiles',
         tileIds: tiles.map((t) => t.id),
       });
       for (const tileId of missing) {
-        const info = tiles.find((t) => t.id === tileId);
-        if (!info) continue;
-        showToast(`Loading DEM ${tileId}…`, true);
-        const gzBuf = await datastore.getDemTileGzBuffer(info);
+        const gzBuf = await datastore.getCachedDemTileGzBuffer(tileId);
+        if (!gzBuf) continue;
+        showToast(`Loading offline DEM ${tileId}…`, true);
         const copy = gzBuf.slice(0);
         await callWorker({ type: 'loadTile', tileId, gzBuffer: copy }, [copy]);
         if (myNonce !== computeNonce) return;
@@ -616,11 +683,11 @@ async function recomputeHorizon() {
     updateLocationHud();
 
     if (!result.inCoverage) {
-      showToast('Outside local Devon DEM tiles — pick a Devon viewpoint to preview');
-    } else {
+      showToast('No offline DEM tiles cached for this area — open Settings to download a pack');
+    } else if (!(state.locationSource === 'gps' && state.gpsAccuracyM >= 250)) {
       const visibleInRange = getVisibleCountInRange();
       const rangeStr = formatDistance(state.maxDistM, state.distUnit);
-      showToast(`${visibleInRange} landmarks within ${rangeStr} (${result.elapsedMs}ms)`);
+      showToast(`${visibleInRange} features within ${rangeStr} (${result.elapsedMs}ms)`);
     }
   } catch (err) {
     console.error(err);
@@ -628,15 +695,12 @@ async function recomputeHorizon() {
   }
 }
 
-function setLocation(lat, lon, name, source, optionalBearing = null) {
+function setLocation(lat, lon, name, source, accuracyM = null) {
   state.lat = lat;
   state.lon = lon;
   state.locationName = name;
   state.locationSource = source;
-  if (optionalBearing !== null && !state.compassActive) {
-    state.headingDeg = optionalBearing;
-    state.pitchDeg = 0;
-  }
+  state.gpsAccuracyM = accuracyM;
   latInput.value = lat.toFixed(5);
   lonInput.value = lon.toFixed(5);
   selectPeak(null);
@@ -657,20 +721,20 @@ function stopGpsWatch() {
   }
 }
 
-function requestGpsLocation() {
+function requestGpsLocation(silentStart = false) {
   if (!navigator.geolocation) {
-    showToast('Geolocation not supported by this browser');
+    if (!silentStart) showToast('Geolocation not supported by this browser');
     return;
   }
   stopGpsWatch();
-  showToast('Acquiring GPS satellites… (up to 45s offline)', true);
+  if (!silentStart) showToast('Acquiring GPS satellites… (up to 45s offline)', true);
 
   let gotFix = false;
   let bestAcc = Infinity;
 
   gpsWatchStopTimer = setTimeout(() => {
-    if (!gotFix) {
-      showToast('GPS timed out — check clear sky or warm GPS in Maps');
+    if (!gotFix && !silentStart) {
+      showToast('GPS timed out — step into clear sky or warm GPS in Maps');
     }
     stopGpsWatch();
   }, 45000);
@@ -689,19 +753,24 @@ function requestGpsLocation() {
       if (!gotFix || (acc > 0 && acc < bestAcc * 0.7) || movedM > 25) {
         gotFix = true;
         if (acc > 0) bestAcc = Math.min(bestAcc, acc);
-        const isApprox = acc >= 300;
-        const label = isApprox ? `Approx GPS (±${acc}m)` : `My GPS (±${acc}m)`;
-        setLocation(latitude, longitude, label, 'gps');
-        closeSheet();
+        const isApprox = acc >= 250;
+        const isLow = acc > 50 && acc < 250;
+        const label = isApprox
+          ? `Approx GPS (±${acc}m)`
+          : isLow
+            ? `GPS (±${acc}m)`
+            : `My GPS (±${acc}m)`;
+        saveLastGps(latitude, longitude, acc);
+        setLocation(latitude, longitude, label, 'gps', acc);
+        if (!silentStart) closeSheet();
         if (isApprox) {
           showToast(
-            `Approximate GPS (±${acc}m) — enable "Use precise location" in Android Settings → Apps → Chrome → Permissions → Location`,
+            `⚠ Approximate GPS (±${acc}m) — enable "Use precise location" for Chrome in Android Settings`,
             true
           );
         }
       }
 
-      // Stop watching once we have a tight satellite lock to conserve battery
       if (acc > 0 && acc <= 25) {
         stopGpsWatch();
       }
@@ -709,9 +778,9 @@ function requestGpsLocation() {
     (err) => {
       if (err.code === 1) {
         stopGpsWatch();
-        showToast('Location blocked — check Chrome Site Settings → Location');
+        if (!silentStart) showToast('Location blocked — check Chrome Site Settings → Location');
       } else if (err.code === 2) {
-        if (!gotFix) {
+        if (!gotFix && !silentStart) {
           showToast('Waiting for GPS signal (check Android Location is on)…', true);
         }
       } else if (err.code === 3) {
@@ -719,11 +788,13 @@ function requestGpsLocation() {
           navigator.geolocation.getCurrentPosition(
             (pos) => {
               const { latitude, longitude, accuracy } = pos.coords;
-              setLocation(latitude, longitude, `My GPS (±${Math.round(accuracy)}m)`, 'gps');
-              closeSheet();
+              const acc = Math.round(accuracy || 0);
+              const label = acc >= 250 ? `Approx GPS (±${acc}m)` : `My GPS (±${acc}m)`;
+              saveLastGps(latitude, longitude, acc);
+              setLocation(latitude, longitude, label, 'gps', acc);
             },
             () => {
-              showToast('GPS timed out — step into clear sky or warm GPS in Maps');
+              if (!silentStart) showToast('GPS timed out — check clear sky or Android Location');
             },
             { enableHighAccuracy: false, timeout: 10000, maximumAge: 120000 }
           );
@@ -735,6 +806,26 @@ function requestGpsLocation() {
   );
 }
 
+async function startCompass(isAuto = false) {
+  // iOS Safari requires a direct user tap for requestPermission(); don't fail noisily on auto-start
+  if (
+    isAuto &&
+    typeof DeviceOrientationEvent !== 'undefined' &&
+    typeof DeviceOrientationEvent.requestPermission === 'function'
+  ) {
+    return false;
+  }
+  const ok = await compass.start();
+  if (ok) {
+    state.compassActive = true;
+    state.pitchDeg = 0;
+    compassBtn.classList.add('active');
+    compassDot.className = 'dot live';
+    if (!isAuto) showToast('Compass active — drag left/right to fine-tune');
+  }
+  return ok;
+}
+
 async function toggleCompass() {
   if (state.compassActive) {
     compass.stop();
@@ -743,17 +834,222 @@ async function toggleCompass() {
     compassDot.className = 'dot';
     return;
   }
-  const ok = await compass.start();
-  if (ok) {
-    state.compassActive = true;
-    state.pitchDeg = 0;
-    compassBtn.classList.add('active');
-    compassDot.className = 'dot live';
-    showToast('Compass active — drag left/right to fine-tune');
+  await startCompass(false);
+}
+
+// --- Offline Pack Download Manager with Wi-Fi vs Mobile Data Warning ---
+
+let pendingDownload = null;
+
+function showDownloadConfirm({ title, body, confirmLabel, altLabel, cancelLabel = 'Wait for Wi-Fi', onConfirm, onAlt }) {
+  dlModalTitle.textContent = title;
+  dlModalBody.textContent = body;
+  dlConfirmBtn.textContent = confirmLabel;
+  dlCancelBtn.textContent = cancelLabel;
+  if (altLabel && onAlt) {
+    dlAltBtn.textContent = altLabel;
+    dlAltBtn.classList.remove('hidden');
+  } else {
+    dlAltBtn.classList.add('hidden');
+  }
+  pendingDownload = { onConfirm, onAlt };
+  downloadModal.classList.remove('hidden');
+}
+
+function closeDownloadModal() {
+  downloadModal.classList.add('hidden');
+  pendingDownload = null;
+}
+
+dlConfirmBtn.addEventListener('click', async () => {
+  const fn = pendingDownload?.onConfirm;
+  closeDownloadModal();
+  if (fn) await fn();
+});
+
+dlAltBtn.addEventListener('click', async () => {
+  const fn = pendingDownload?.onAlt;
+  closeDownloadModal();
+  if (fn) await fn();
+});
+
+dlCancelBtn.addEventListener('click', closeDownloadModal);
+
+async function executePackDownload(packId) {
+  try {
+    await datastore.downloadPack(packId, ({ label, pct }) => {
+      datastoreProgress.style.width = `${pct}%`;
+      showToast(`${label} (${pct}%)`, true);
+    });
+    const peaksGz = await datastore.getPeaksGzBuffer();
+    if (peaksGz) {
+      const copy = peaksGz.slice(0);
+      await callWorker({ type: 'loadPeaks', gzBuffer: copy }, [copy]);
+    }
+    await refreshDatastoreUi();
+    await recomputeHorizon();
+    showToast('Offline dataset ready');
+  } catch (err) {
+    showToast('Download failed: ' + err.message);
   }
 }
 
-// Distance cycle button (unit-aware): Auto -> 5/10/20/40/95 km or 3/6/12/25/59 mi
+async function requestPackDownload(packStatus, isInitialPrompt = false) {
+  const net = getNetworkInfo();
+  if (!net.online) {
+    showToast('You are offline — connect to Wi-Fi to download terrain packs');
+    return;
+  }
+
+  const sizeBytes = packStatus.missingBytes > 0 ? packStatus.missingBytes : packStatus.totalBytes;
+  const sizeStr = formatBytesMb(sizeBytes);
+  const statuses = await datastore.getPackStatuses();
+  const smallerPack = statuses.find((p) => p.id !== packStatus.id && !p.installed && p.missingBytes < sizeBytes);
+
+  // Warn on Mobile Data / Data Saver (>1 MB or initial launch), or unverified mobile network (>5 MB or initial launch)
+  const shouldWarn =
+    (net.isCellular && (sizeBytes > 1024 * 1024 || isInitialPrompt)) ||
+    (net.isUnverifiedMobile && (sizeBytes > 5 * 1024 * 1024 || isInitialPrompt));
+  if (shouldWarn) {
+    const altSizeStr = smallerPack ? formatBytesMb(smallerPack.missingBytes || smallerPack.totalBytes) : '';
+    const netText = net.isCellular
+      ? `You are on ${net.label}.`
+      : `Could not confirm Wi-Fi (${net.label}).`;
+    showDownloadConfirm({
+      title: net.isCellular ? 'Mobile Data Download Warning' : 'Confirm Terrain Download',
+      body:
+        `${netText} Downloading "${packStatus.name}" will transfer approximately ${sizeStr}. ` +
+        `Once saved, it works 100% offline with zero data use.`,
+      confirmLabel: `Download (${sizeStr})`,
+      altLabel: smallerPack ? `Use ${smallerPack.name} (${altSizeStr})` : null,
+      cancelLabel: 'Wait for Wi-Fi',
+      onConfirm: () => executePackDownload(packStatus.id),
+      onAlt: smallerPack ? () => executePackDownload(smallerPack.id) : null,
+    });
+    return;
+  }
+
+  await executePackDownload(packStatus.id);
+}
+
+function updateNetworkBadge() {
+  const net = getNetworkInfo();
+  netBadge.textContent = net.label;
+  netBadge.className = `net-badge ${!net.online ? 'offline' : net.isWifi ? 'wifi' : net.isCellular ? 'cellular' : ''}`;
+}
+
+async function refreshDatastoreUi() {
+  updateNetworkBadge();
+  try {
+    const sum = await datastore.getCacheSummary();
+    const statuses = await datastore.getPackStatuses();
+    const cachedMb = formatBytesMb(sum.cachedBytes);
+    const totalMb = formatBytesMb(sum.totalBytes);
+    storageBadge.textContent = sum.persisted ? `${cachedMb} · Persistent` : `${cachedMb} cached`;
+
+    const statusText = sum.ready
+      ? 'Full region cached for offline use'
+      : sum.hasAnyData
+        ? 'Partial region cached offline'
+        : 'No terrain downloaded yet';
+    datastoreInfo.innerHTML =
+      `<strong>${statusText}</strong><br>` +
+      `${sum.cachedTiles}/${sum.totalTiles} DEM tiles (30m) · ${datastore.manifest?.peaks?.count ?? 0} features · ${cachedMb} / ${totalMb}`;
+    datastoreProgress.style.width = `${Math.round((sum.cachedTiles / Math.max(1, sum.totalTiles)) * 100)}%`;
+
+    packList.innerHTML = '';
+    for (const st of statuses) {
+      const card = document.createElement('div');
+      card.className = `pack-card${st.installed ? ' installed' : ''}`;
+
+      const head = document.createElement('div');
+      head.className = 'pack-head';
+      head.innerHTML =
+        `<span class="pack-name">${st.name}</span>` +
+        `<span class="pack-size">${formatBytesMb(st.totalBytes)}</span>`;
+      card.appendChild(head);
+
+      const desc = document.createElement('div');
+      desc.className = 'pack-desc';
+      desc.textContent = st.description || `${st.totalTiles} tiles`;
+      card.appendChild(desc);
+
+      const actions = document.createElement('div');
+      actions.className = 'pack-actions';
+
+      const statusEl = document.createElement('span');
+      statusEl.className = `pack-status${st.installed && !st.updateAvailable ? ' ok' : ''}`;
+      statusEl.textContent = st.updateAvailable
+        ? `Update available (${formatBytesMb(st.missingBytes)})`
+        : st.installed
+          ? `Downloaded (${st.cachedTiles}/${st.totalTiles} tiles)`
+          : st.cachedTiles > 0
+            ? `${st.cachedTiles}/${st.totalTiles} tiles cached`
+            : 'Not downloaded';
+      actions.appendChild(statusEl);
+
+      const btnGroup = document.createElement('div');
+      btnGroup.style.display = 'flex';
+      btnGroup.style.gap = '6px';
+
+      if (!st.installed || st.updateAvailable) {
+        const dlBtn = document.createElement('button');
+        dlBtn.type = 'button';
+        dlBtn.className = 'pack-btn primary';
+        const deltaStr = formatBytesMb(st.missingBytes || st.totalBytes);
+        dlBtn.textContent = st.updateAvailable ? `Update (${deltaStr})` : `Download (${deltaStr})`;
+        dlBtn.addEventListener('click', () => requestPackDownload(st, false));
+        btnGroup.appendChild(dlBtn);
+      }
+
+      if (st.cachedTiles > 0) {
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'pack-btn';
+        rmBtn.textContent = 'Remove';
+        rmBtn.addEventListener('click', async () => {
+          const { removedCount, keptPackName } = await datastore.removePack(st.id);
+          await refreshDatastoreUi();
+          showToast(
+            keptPackName
+              ? `Removed ${removedCount} outer tiles (kept ${keptPackName})`
+              : `Removed ${removedCount} tiles from ${st.name}`
+          );
+        });
+        btnGroup.appendChild(rmBtn);
+      }
+
+      actions.appendChild(btnGroup);
+      card.appendChild(actions);
+      packList.appendChild(card);
+    }
+  } catch (err) {
+    datastoreInfo.textContent = 'Offline datastore unavailable: ' + err.message;
+  }
+}
+
+clearDataBtn.addEventListener('click', () => {
+  showDownloadConfirm({
+    title: 'Clear Offline Data?',
+    body: 'This removes all cached terrain tiles and named features from your device. You will need a connection to re-download them before going offline.',
+    confirmLabel: 'Clear Offline Cache',
+    cancelLabel: 'Cancel',
+    onConfirm: async () => {
+      await datastore.clearAllOfflineData();
+      await refreshDatastoreUi();
+      showToast('Offline terrain cache cleared');
+    },
+  });
+});
+
+window.addEventListener('online', updateNetworkBadge);
+window.addEventListener('offline', updateNetworkBadge);
+if (navigator.connection?.addEventListener) {
+  navigator.connection.addEventListener('change', updateNetworkBadge);
+}
+
+// --- Distance, Settings & Gesture Controls ---
+
 distBtn.addEventListener('click', () => {
   const isMi = state.distUnit === 'mi';
   const cycle = isMi ? DIST_CYCLE_MI : DIST_CYCLE_KM;
@@ -799,6 +1095,14 @@ distSlider.addEventListener('input', () => {
   updateLocationHud();
 });
 
+distAutoBtn.addEventListener('click', () => {
+  state.autoRange = true;
+  if (state.lastCompute) state.maxDistM = state.lastCompute.autoMaxDistM;
+  saveSettings();
+  updateDistanceUi();
+  updateLocationHud();
+});
+
 unitKmBtn.addEventListener('click', () => setDistanceUnit('km'));
 unitMiBtn.addEventListener('click', () => setDistanceUnit('mi'));
 losVisibleBtn.addEventListener('click', () => setShowHidden(false));
@@ -807,37 +1111,24 @@ losHiddenBtn.addEventListener('click', () => setShowHidden(true));
 selectedPinBtn.addEventListener('click', () => {
   if (state.selectedPeak) togglePinFeature(state.selectedPeak, true);
 });
-
 selectedPinLabelBtn.addEventListener('click', () => {
   if (state.selectedPeak) togglePinAlwaysLabel(featurePinId(state.selectedPeak));
 });
-
 selectedCoordsBtn.addEventListener('click', () => {
   selectedCoordsMenu.classList.toggle('hidden');
 });
-
 selectedCopyBtn.addEventListener('click', () => {
   if (state.selectedPeak && typeof state.selectedPeak.lat === 'number') {
     copyCoordsToClipboard(state.selectedPeak.lat, state.selectedPeak.lon);
     selectedCoordsMenu.classList.add('hidden');
   }
 });
-
 sheetCoordsBtn.addEventListener('click', () => {
   sheetCoordsMenu.classList.toggle('hidden');
 });
-
 sheetCopyBtn.addEventListener('click', () => {
   copyCoordsToClipboard(state.lat, state.lon);
   sheetCoordsMenu.classList.add('hidden');
-});
-
-distAutoBtn.addEventListener('click', () => {
-  state.autoRange = true;
-  if (state.lastCompute) state.maxDistM = state.lastCompute.autoMaxDistM;
-  saveSettings();
-  updateDistanceUi();
-  updateLocationHud();
 });
 
 // Touch & mouse gestures
@@ -879,7 +1170,7 @@ canvas.addEventListener('pointermove', (e) => {
     if (curDist > 10) {
       const ratio = pinchStart.dist / curDist;
       state.fovDeg = Math.max(28, Math.min(110, pinchStart.fov * ratio));
-      fovSlider.value = Math.round(state.fovDeg);
+      fovSlider.value = String(Math.round(state.fovDeg));
       fovVal.textContent = `${Math.round(state.fovDeg)}°`;
       movedDuringPointer = true;
     }
@@ -889,7 +1180,6 @@ canvas.addEventListener('pointermove', (e) => {
   if (activePointers.size === 1 && dragStart) {
     const dx = e.clientX - dragStart.x;
     const dy = e.clientY - dragStart.y;
-    // Allow 14px Android touch slop so tapping a peak label isn't swallowed as a drag
     if (!movedDuringPointer && Math.hypot(dx, dy) <= 14) return;
     movedDuringPointer = true;
 
@@ -897,7 +1187,7 @@ canvas.addEventListener('pointermove', (e) => {
     if (state.compassActive) {
       const newCal = dragStart.calOffset - dx * degPerPx;
       compass.setCalibrationOffset(newCal);
-      calSlider.value = Math.round(compass.calibrationOffsetDeg);
+      calSlider.value = String(Math.round(compass.calibrationOffsetDeg));
       calVal.textContent = `${compass.calibrationOffsetDeg >= 0 ? '+' : ''}${Math.round(compass.calibrationOffsetDeg)}°`;
     } else {
       state.headingDeg = (dragStart.heading - dx * degPerPx + 360) % 360;
@@ -931,11 +1221,14 @@ canvas.addEventListener(
   (e) => {
     e.preventDefault();
     state.fovDeg = Math.max(28, Math.min(110, state.fovDeg + Math.sign(e.deltaY) * 4));
-    fovSlider.value = Math.round(state.fovDeg);
+    fovSlider.value = String(Math.round(state.fovDeg));
     fovVal.textContent = `${Math.round(state.fovDeg)}°`;
+    saveSettings();
   },
   { passive: false }
 );
+
+// --- Search & Favourites Sheet ---
 
 function openSearchSheet() {
   searchBackdrop.classList.remove('hidden');
@@ -974,15 +1267,14 @@ function renderSearchList() {
   if (!q) {
     searchStatus.textContent = `Pinned Favourites (${pinnedMap.size})`;
     for (const pin of pinnedMap.values()) {
-      const live = peakById.get(pin.id);
-      items.push({ pin, live });
+      items.push({ pin, live: peakById.get(pin.id) });
     }
     items.sort((a, b) => (a.live?.distM ?? 1e9) - (b.live?.distM ?? 1e9));
     if (items.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'search-empty';
       empty.textContent =
-        'No favourites pinned yet. Type above to search nearby peaks, tors, headlands, islands, forts, or villages — or tap any dot on the horizon and tap ☆ Pin.';
+        'No favourites pinned yet. Type above to search peaks, tors, headlands, lighthouses, islands, or forts — or tap any dot on the horizon and tap ☆ Pin.';
       searchList.appendChild(empty);
       return;
     }
@@ -1019,7 +1311,7 @@ function renderSearchList() {
     if (items.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'search-empty';
-      empty.textContent = `No features matching "${searchInput.value.trim()}" within 95 km of this viewpoint.`;
+      empty.textContent = `No features matching "${searchInput.value.trim()}" within 95 km of this location.`;
       searchList.appendChild(empty);
       return;
     }
@@ -1049,13 +1341,13 @@ function renderSearchList() {
       const typeLabel = live.meta?.s || CATEGORY_NAMES[live.cat ?? 0] || 'peak';
       const brg = Math.round(live.azDeg) % 360;
       const distStr = formatDistance(live.distM, state.distUnit);
-      const elePart = (live.cat ?? 0) <= 3 && live.ele > 4 ? `${live.ele}m · ` : '';
+      const elePart = (live.cat ?? 0) <= 4 && live.ele > 4 ? `${live.ele}m · ` : '';
       const tag = live.occluded ? ' · behind ridge' : live.distM > state.maxDistM ? ' · beyond range' : '';
       meta.textContent = `${typeLabel} · ${elePart}${distStr} · ${String(brg).padStart(3, '0')}° ${formatCardinal(brg)}${tag}`;
       mainBtn.addEventListener('click', () => jumpToFeature(live));
     } else {
       meta.textContent = `${target.lat?.toFixed(4)}, ${target.lon?.toFixed(4)} · >95 km from current spot`;
-      mainBtn.addEventListener('click', () => showToast(`${target.name} is outside 95 km of current viewpoint`));
+      mainBtn.addEventListener('click', () => showToast(`${target.name} is outside 95 km of current location`));
     }
     mainBtn.appendChild(meta);
     row.appendChild(mainBtn);
@@ -1064,8 +1356,8 @@ function renderSearchList() {
       const lblBtn = document.createElement('button');
       lblBtn.type = 'button';
       lblBtn.className = `row-chip${pin.alwaysShowName ? ' on' : ''}`;
-      lblBtn.title = 'Toggle always showing name on horizon';
-      lblBtn.textContent = pin.alwaysShowName ? 'Name On' : 'Dot Only';
+      lblBtn.title = 'Toggle how this pinned item is shown on the horizon';
+      lblBtn.textContent = pin.alwaysShowName ? 'Show: Always' : 'Show: Dot';
       lblBtn.addEventListener('click', () => {
         togglePinAlwaysLabel(id);
         renderSearchList();
@@ -1100,11 +1392,14 @@ searchClear.addEventListener('click', () => {
   searchInput.focus();
 });
 
+// --- Main Settings & Data Sheet ---
+
 function openSheet() {
   sheetCoordsMenu.classList.add('hidden');
   sheetBackdrop.classList.remove('hidden');
+  updateLocationAccuracyFlags();
   updateDistanceUi();
-  refreshDatastoreInfo();
+  refreshDatastoreUi();
 }
 function closeSheet() {
   sheetBackdrop.classList.add('hidden');
@@ -1117,8 +1412,8 @@ sheetBackdrop.addEventListener('click', (e) => {
 });
 
 compassBtn.addEventListener('click', toggleCompass);
-gpsBtn.addEventListener('click', requestGpsLocation);
-sheetGpsBtn.addEventListener('click', requestGpsLocation);
+gpsBtn.addEventListener('click', () => requestGpsLocation(false));
+sheetGpsBtn.addEventListener('click', () => requestGpsLocation(false));
 selectedClose.addEventListener('click', () => selectPeak(null));
 
 reliefBtn.addEventListener('click', () => {
@@ -1144,7 +1439,8 @@ coordGoBtn.addEventListener('click', () => {
     showToast('Enter valid decimal lat / lon');
     return;
   }
-  setLocation(la, lo, 'Custom Point', 'custom');
+  stopGpsWatch();
+  setLocation(la, lo, 'Manual Point', 'custom', null);
   closeSheet();
 });
 
@@ -1169,87 +1465,31 @@ eyeSlider.addEventListener('input', () => {
 eyeSlider.addEventListener('change', () => recomputeHorizon());
 resetSettingsBtn.addEventListener('click', resetAllSettings);
 
-// Chrome / Android native "Install app" prompt support
+// Chrome / Android native "Install app" prompt
 let deferredInstallPrompt = null;
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
   deferredInstallPrompt = e;
   installAppBtn.classList.remove('hidden');
 });
-
 window.addEventListener('appinstalled', () => {
   deferredInstallPrompt = null;
   installAppBtn.classList.add('hidden');
   showToast('PeakMatcher installed for offline use');
 });
-
 installAppBtn.addEventListener('click', async () => {
   if (!deferredInstallPrompt) return;
   deferredInstallPrompt.prompt();
-  try {
-    await deferredInstallPrompt.userChoice;
-  } catch { /* ignore */ }
+  try { await deferredInstallPrompt.userChoice; } catch { /* ignore */ }
   deferredInstallPrompt = null;
   installAppBtn.classList.add('hidden');
 });
 
-for (const preset of DEVON_PRESETS) {
-  const btn = document.createElement('button');
-  btn.className = 'preset-btn';
-  btn.innerHTML = `<strong>${preset.name}</strong><span>${preset.area}</span>`;
-  btn.addEventListener('click', () => {
-    setLocation(preset.lat, preset.lon, preset.name, 'preset', preset.initialBearing);
-    closeSheet();
-  });
-  presetGrid.appendChild(btn);
-}
-
-async function refreshDatastoreInfo() {
-  try {
-    const sum = await datastore.getCacheSummary();
-    const m = datastore.manifest;
-    const cachedMb = (sum.cachedBytes / (1024 * 1024)).toFixed(1);
-    const totalMb = (sum.totalBytes / (1024 * 1024)).toFixed(1);
-    const status = sum.ready ? 'Ready for 100% offline use' : 'Partially cached';
-    const persistTag = sum.persisted ? ' · Persistent storage granted' : '';
-    datastoreInfo.innerHTML =
-      `<strong>${m?.region || 'Offline Pack'}</strong> — ${status}<br>` +
-      `${sum.cachedTiles}/${sum.totalTiles} DEM tiles (30m Copernicus) · ${m?.peaks?.count ?? 0} features (OSM + GeoNames) · ` +
-      `${cachedMb} / ${totalMb} MB in IndexedDB${persistTag}`;
-    datastoreProgress.style.width = `${Math.round((sum.cachedTiles / Math.max(1, sum.totalTiles)) * 100)}%`;
-  } catch (err) {
-    datastoreInfo.textContent = 'Offline datastore unavailable: ' + err.message;
-  }
-}
-
-syncBtn.addEventListener('click', async () => {
-  syncBtn.disabled = true;
-  try {
-    await datastore.syncAllOffline(({ label, pct }) => {
-      datastoreProgress.style.width = `${pct}%`;
-      showToast(`${label} (${pct}%)`, true);
-    });
-    const peaksGz = await datastore.getPeaksGzBuffer();
-    if (peaksGz) {
-      const copy = peaksGz.slice(0);
-      await callWorker({ type: 'loadPeaks', gzBuffer: copy }, [copy]);
-    }
-    await refreshDatastoreInfo();
-    await recomputeHorizon();
-    showToast('Offline datastore verified');
-  } catch (err) {
-    showToast('Sync failed: ' + err.message);
-  } finally {
-    syncBtn.disabled = false;
-  }
-});
-
+// Live offline celestial positions (Sun & Moon)
 let lastCelestialUpdate = 0;
 let cachedCelestial = null;
-
 function getLiveCelestial() {
   const now = Date.now();
-  // Recompute every 15 seconds (or immediately when location changes)
   if (
     !cachedCelestial ||
     now - lastCelestialUpdate > 15000 ||
@@ -1294,36 +1534,48 @@ async function init() {
   syncSettingsControls();
   latInput.value = state.lat.toFixed(5);
   lonInput.value = state.lon.toFixed(5);
+  updateLocationHud();
   requestAnimationFrame(renderLoop);
 
+  // Default ON at startup: start Compass & GPS location immediately
+  startCompass(true);
+  requestGpsLocation(true);
+
   try {
-    showToast('Initializing offline datastore…', true);
     await datastore.init();
+    datastoreReady = true;
+    const sum = await datastore.getCacheSummary();
+    const net = getNetworkInfo();
 
-    await datastore.syncAllOffline(({ label, pct }) => {
-      datastoreProgress.style.width = `${pct}%`;
-      showToast(`${label} (${pct}%)`, true);
-    });
-
-    const peaksGz = await datastore.getPeaksGzBuffer();
-    if (peaksGz) {
-      const copy = peaksGz.slice(0);
-      await callWorker({ type: 'loadPeaks', gzBuffer: copy }, [copy]);
-    }
-
-    await refreshDatastoreInfo();
-    await recomputeHorizon();
-
-    if (navigator.permissions?.query) {
-      try {
-        const perm = await navigator.permissions.query({ name: 'geolocation' });
-        if (perm.state === 'granted') {
-          requestGpsLocation();
+    if (!sum.hasAnyData) {
+      // First-time launch with no cached terrain yet: warn before downloading on mobile/unverified cellular data
+      const statuses = await datastore.getPackStatuses();
+      const rec = statuses.find((p) => p.recommended) || statuses[0];
+      if (rec) {
+        if (net.isCellular || net.isUnverifiedMobile) {
+          await requestPackDownload(rec, true);
+        } else if (net.online) {
+          await executePackDownload(rec.id);
+        } else {
+          showToast('Offline — connect to Wi-Fi once to download terrain data', true);
         }
-      } catch {
-        // Ignore
       }
+    } else {
+      // Already cached offline: only auto-refresh small (~240 KB) features pack if NOT on mobile data
+      if (net.online && !net.isCellular && !sum.peaksUpToDate) {
+        try {
+          await datastore.refreshPeaksOnly();
+        } catch { /* keep cached peaks */ }
+      }
+      const peaksGz = await datastore.getPeaksGzBuffer();
+      if (peaksGz) {
+        const copy = peaksGz.slice(0);
+        await callWorker({ type: 'loadPeaks', gzBuffer: copy }, [copy]);
+      }
+      await recomputeHorizon();
     }
+
+    await refreshDatastoreUi();
   } catch (err) {
     console.error(err);
     showToast('Startup error: ' + err.message, true);

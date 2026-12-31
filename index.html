@@ -25,7 +25,7 @@
       </div>
 
       <div class="hud-group">
-        <div id="bearing-text" class="pill bearing-badge">135° SE</div>
+        <div id="bearing-text" class="pill bearing-badge">180° S</div>
       </div>
 
       <div class="hud-group">
@@ -51,7 +51,7 @@
         <div id="selected-desc" class="selected-desc hidden"></div>
         <div class="selected-actions">
           <button id="selected-pin-btn" class="action-link" type="button" title="Pin / favourite this feature">☆ Pin</button>
-          <button id="selected-pin-label-btn" class="action-link hidden" type="button" title="Always display this pinned feature's name">Name: Always</button>
+          <button id="selected-pin-label-btn" class="action-link hidden" type="button" title="Toggle how this pinned feature is shown">Show: Always</button>
           <button id="selected-coords-btn" class="action-link maps" type="button" title="Open in Maps or copy coordinates">
             <span id="selected-coords" class="coords-mono"></span>
             <span>▾</span>
@@ -65,14 +65,17 @@
       </div>
 
       <div class="controls-row">
-        <button id="location-summary" class="location-summary" title="Change viewpoint or offline settings">
-          <span id="loc-title" class="loc-title">High Willhays</span>
-          <span id="loc-sub" class="loc-sub">Loading offline terrain…</span>
+        <button id="location-summary" class="location-summary" title="Location, settings & offline datasets">
+          <span class="loc-title-row">
+            <span id="loc-dot" class="dot"></span>
+            <span id="loc-title" class="loc-title">Locating…</span>
+          </span>
+          <span id="loc-sub" class="loc-sub">Starting GPS &amp; offline store…</span>
         </button>
 
         <div class="hud-group">
           <button id="dist-btn" class="pill" title="Cycle max view distance (Auto from height)">Auto 22km</button>
-          <button id="gps-btn" class="pill" title="Use browser GPS location">Locate</button>
+          <button id="gps-btn" class="pill" title="Refresh GPS location">Locate</button>
         </div>
       </div>
     </footer>
@@ -96,17 +99,19 @@
       </div>
     </div>
 
-    <!-- Location, View Controls & Offline Datastore Sheet -->
+    <!-- Location, Settings & Offline Datasets Sheet -->
     <div id="sheet-backdrop" class="sheet-backdrop hidden" role="dialog" aria-modal="true">
       <div class="sheet">
         <div class="sheet-handle"></div>
         <div class="sheet-header">
-          <h2 class="sheet-title">Viewpoint &amp; Offline Store</h2>
+          <h2 class="sheet-title">Location, Settings &amp; Offline Data</h2>
           <button id="sheet-close" class="pill icon-only" aria-label="Close">×</button>
         </div>
 
+        <div id="gps-warning-banner" class="warning-banner hidden"></div>
+
         <div class="btn-row">
-          <button id="sheet-gps-btn" class="btn primary">Use My GPS Location</button>
+          <button id="sheet-gps-btn" class="btn primary">Refresh GPS Location</button>
           <button id="sheet-coords-btn" class="btn" type="button" style="flex:0 1 auto">Coords ▾</button>
         </div>
         <div id="sheet-coords-menu" class="coords-menu hidden" style="margin-top:8px">
@@ -114,10 +119,7 @@
           <button id="sheet-copy-btn" class="coords-menu-btn" type="button">Copy Coords</button>
         </div>
 
-        <div class="section-label">Devon Test Viewpoints</div>
-        <div id="preset-grid" class="preset-grid"></div>
-
-        <div class="section-label">Custom Coordinates (Decimal)</div>
+        <div class="section-label">Manual Coordinates (Decimal)</div>
         <div class="coord-form">
           <input id="lat-input" type="number" step="0.0001" placeholder="Lat" aria-label="Latitude" />
           <input id="lon-input" type="number" step="0.0001" placeholder="Lon" aria-label="Longitude" />
@@ -155,8 +157,8 @@
         </div>
         <label class="slider-row">
           <span>Field of View</span>
-          <input id="fov-slider" type="range" min="28" max="110" value="48" />
-          <span id="fov-val" class="mono-val">48°</span>
+          <input id="fov-slider" type="range" min="28" max="110" value="55" />
+          <span id="fov-val" class="mono-val">55°</span>
         </label>
         <label class="slider-row">
           <span>Compass Offset</span>
@@ -173,20 +175,38 @@
           <button id="install-app-btn" class="btn primary hidden" type="button">Install App</button>
         </div>
 
-        <div class="section-label">Offline Datastore</div>
+        <div class="section-label">Offline Datasets &amp; Downloads</div>
         <div class="datastore-box">
-          <div id="datastore-info">Checking IndexedDB cache…</div>
+          <div class="net-row">
+            <span id="net-badge" class="net-badge">Checking network…</span>
+            <span id="storage-badge" class="mono-val" style="min-width:auto"></span>
+          </div>
+          <div id="datastore-info" style="margin-top:6px">Checking IndexedDB cache…</div>
           <div class="progress-bar"><div id="datastore-progress" class="progress-fill"></div></div>
         </div>
+        <div id="pack-list" class="pack-list"></div>
         <div class="btn-row" style="margin-top:8px">
-          <button id="sync-btn" class="btn">Verify / Cache Offline Pack</button>
+          <button id="clear-data-btn" class="btn danger-outline" type="button">Clear Offline Data</button>
         </div>
 
         <p class="attribution">
           Elevation: Copernicus DEM GLO-30 (ESA / Airbus).<br />
           Features: © OpenStreetMap contributors (ODbL), GeoNames (CC BY 4.0) &amp; Wikipedia/Wikidata (CC BY-SA 4.0).<br />
-          Tip: Drag left/right while Compass is on to fine-tune alignment.
+          Tip: Align the Sun ☀ or Moon ☾ on the compass ribbon by dragging left/right while Compass is on.
         </p>
+      </div>
+    </div>
+
+    <!-- Mobile Data / Download Size Warning Modal -->
+    <div id="download-modal" class="sheet-backdrop hidden" role="dialog" aria-modal="true" style="align-items:center;padding:18px">
+      <div class="modal-card">
+        <h3 id="dl-modal-title" class="modal-title">Download Offline Terrain</h3>
+        <p id="dl-modal-body" class="modal-body"></p>
+        <div class="modal-actions">
+          <button id="dl-confirm-btn" class="btn primary" type="button">Download</button>
+          <button id="dl-alt-btn" class="btn hidden" type="button">Smaller Pack</button>
+          <button id="dl-cancel-btn" class="btn" type="button">Wait for Wi-Fi</button>
+        </div>
       </div>
     </div>
   </div>
