@@ -1,4 +1,4 @@
-const CACHE_NAME = 'peakmatcher-shell-v19';
+const CACHE_NAME = 'peakmatcher-shell-v20';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -10,6 +10,7 @@ const SHELL_ASSETS = [
   './icons/icon-maskable-512.png',
   './src/main.js',
   './src/datastore.js',
+  './src/packs-ui.js',
   './src/compass.js',
   './src/renderer.js',
   './src/celestial.js',

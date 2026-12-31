@@ -175,36 +175,86 @@
           <button id="install-app-btn" class="btn primary hidden" type="button">Install App</button>
         </div>
 
-        <div class="section-label">Offline Datasets &amp; Downloads</div>
+        <div class="section-label">Offline Maps &amp; Packs</div>
         <div class="datastore-box">
           <div class="net-row">
             <span id="net-badge" class="net-badge">Checking network…</span>
             <span id="storage-badge" class="mono-val" style="min-width:auto"></span>
           </div>
-          <div id="datastore-info" style="margin-top:6px">Checking IndexedDB cache…</div>
-          <div class="progress-bar"><div id="datastore-progress" class="progress-fill"></div></div>
-        </div>
-        <div id="pack-list" class="pack-list"></div>
-        <div class="btn-row" style="margin-top:8px">
-          <button id="clear-data-btn" class="btn danger-outline" type="button">Clear Offline Data</button>
+          <div id="datastore-info" style="margin-top:6px">Checking offline map cache…</div>
+          <div class="btn-row" style="margin-top:10px">
+            <button id="open-packs-btn" class="btn primary" type="button">
+              <span>Manage Offline Maps &amp; Packs</span>
+              <span id="settings-updates-badge" class="inline-badge hidden">Update</span>
+            </button>
+          </div>
         </div>
 
         <p class="attribution">
-          Elevation: Copernicus DEM GLO-30 (ESA / Airbus).<br />
+          Elevation: Copernicus DEM GLO-30 (ESA / Airbus) &amp; AWS Open Data Terrain Tiles (30m).<br />
           Features: © OpenStreetMap contributors (ODbL), GeoNames (CC BY 4.0) &amp; Wikipedia/Wikidata (CC BY-SA 4.0).<br />
           Tip: Align the Sun ☀ or Moon ☾ on the compass ribbon by dragging left/right while Compass is on.
         </p>
       </div>
     </div>
 
-    <!-- Mobile Data / Download Size Warning Modal -->
-    <div id="download-modal" class="sheet-backdrop hidden" role="dialog" aria-modal="true" style="align-items:center;padding:18px">
+    <!-- Dedicated Full-Screen Offline Maps & Packs Subpage -->
+    <section id="packs-page" class="subpage hidden" role="dialog" aria-modal="true" aria-label="Offline Maps and Packs">
+      <header class="subpage-header">
+        <button id="packs-back-btn" class="pill" type="button">← Back</button>
+        <h2 class="subpage-title">Offline Maps</h2>
+        <button id="packs-check-updates-btn" class="pill" type="button">Check Updates</button>
+      </header>
+
+      <div class="subpage-top-controls">
+        <div class="net-row">
+          <span id="packs-net-badge" class="net-badge">Checking…</span>
+          <div class="packs-storage-group">
+            <span id="packs-storage-badge" class="mono-val" style="min-width:auto">0 tiles</span>
+            <button id="packs-clear-btn" class="packs-clear-link" type="button">Clear</button>
+          </div>
+        </div>
+
+        <div id="packs-progress-box" class="packs-progress-box hidden">
+          <div class="packs-progress-row">
+            <span id="packs-progress-text" class="packs-progress-text">Downloading…</span>
+            <button id="packs-cancel-dl-btn" class="pack-btn" type="button">Cancel</button>
+          </div>
+          <div class="progress-bar"><div id="packs-progress-fill" class="progress-fill"></div></div>
+        </div>
+
+        <div id="packs-updates-banner" class="packs-updates-banner hidden">
+          <span id="packs-updates-text"></span>
+          <button id="packs-update-all-btn" class="pack-btn update" type="button">Update All</button>
+        </div>
+
+        <div class="search-input-wrap" style="margin-bottom:8px">
+          <input id="packs-search-input" type="search" placeholder="Search country, state, county, region, city, or peak…" autocomplete="off" aria-label="Search offline map regions" />
+          <button id="packs-search-clear" class="search-clear hidden" type="button" aria-label="Clear search">×</button>
+        </div>
+
+        <div id="packs-tabs" class="segmented full-width" role="tablist">
+          <button class="seg-btn packs-tab-btn active" type="button" data-tab="near">Near Me</button>
+          <button class="seg-btn packs-tab-btn" type="button" data-tab="browse">Browse</button>
+          <button class="seg-btn packs-tab-btn" type="button" data-tab="downloaded">Downloaded</button>
+        </div>
+
+        <nav id="packs-breadcrumbs" class="packs-breadcrumbs hidden" aria-label="Region path"></nav>
+      </div>
+
+      <div id="packs-content" class="subpage-content"></div>
+    </section>
+
+    <!-- Mobile Data / Download Warning / Startup Suggestion Modal -->
+    <div id="download-modal" class="sheet-backdrop hidden" role="dialog" aria-modal="true" style="align-items:center;padding:18px;z-index:60">
       <div class="modal-card">
         <h3 id="dl-modal-title" class="modal-title">Download Offline Terrain</h3>
         <p id="dl-modal-body" class="modal-body"></p>
+        <div id="dl-modal-extra" class="modal-extra hidden"></div>
         <div class="modal-actions">
           <button id="dl-confirm-btn" class="btn primary" type="button">Download</button>
           <button id="dl-alt-btn" class="btn hidden" type="button">Smaller Pack</button>
+          <button id="dl-browse-btn" class="btn hidden" type="button">Browse All Regions…</button>
           <button id="dl-cancel-btn" class="btn" type="button">Wait for Wi-Fi</button>
         </div>
       </div>

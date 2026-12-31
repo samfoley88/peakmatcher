@@ -2,6 +2,7 @@ import { OfflineDatastore, getNetworkInfo, formatBytesMb } from './datastore.js'
 import { CompassController } from './compass.js';
 import { PanoramaRenderer, formatCardinal, formatDistance, CATEGORY_NAMES, featurePinId } from './renderer.js';
 import { getCelestialPositions } from './celestial.js';
+import { PacksPageController } from './packs-ui.js';
 
 const M_PER_MILE = 1609.344;
 const DIST_CYCLE_KM = [null, 5, 10, 20, 40, 95];
@@ -235,16 +236,17 @@ const installAppBtn = document.getElementById('install-app-btn');
 const netBadge = document.getElementById('net-badge');
 const storageBadge = document.getElementById('storage-badge');
 const datastoreInfo = document.getElementById('datastore-info');
-const datastoreProgress = document.getElementById('datastore-progress');
-const packList = document.getElementById('pack-list');
-const clearDataBtn = document.getElementById('clear-data-btn');
+const openPacksBtn = document.getElementById('open-packs-btn');
+const settingsUpdatesBadge = document.getElementById('settings-updates-badge');
 
-// Mobile-data download confirmation modal
+// Mobile-data / Download Warning / Startup Suggestion modal
 const downloadModal = document.getElementById('download-modal');
 const dlModalTitle = document.getElementById('dl-modal-title');
 const dlModalBody = document.getElementById('dl-modal-body');
+const dlModalExtra = document.getElementById('dl-modal-extra');
 const dlConfirmBtn = document.getElementById('dl-confirm-btn');
 const dlAltBtn = document.getElementById('dl-alt-btn');
+const dlBrowseBtn = document.getElementById('dl-browse-btn');
 const dlCancelBtn = document.getElementById('dl-cancel-btn');
 
 // Core modules
@@ -643,6 +645,27 @@ function selectPeak(peak) {
 // Compute horizon from cached offline tiles only (never triggers stealth mobile-data fetches)
 let datastoreReady = false;
 let computeNonce = 0;
+let lastLoadedPeaksLat = null;
+let lastLoadedPeaksLon = null;
+
+async function syncWorkerPeaksForCurrentLocation(force = false) {
+  if (!datastoreReady) return;
+  const movedKm =
+    lastLoadedPeaksLat === null
+      ? Infinity
+      : Math.hypot(
+          (state.lat - lastLoadedPeaksLat) * 111.32,
+          (state.lon - lastLoadedPeaksLon) * 111.32 * Math.cos((state.lat * Math.PI) / 180)
+        );
+  if (!force && movedKm < 20) return;
+
+  const buffers = await datastore.getCachedPeaksBuffersNear(state.lat, state.lon, 105);
+  const copies = buffers.map((b) => b.slice(0));
+  await callWorker({ type: 'loadPeaksPacks', buffers: copies }, copies);
+  lastLoadedPeaksLat = state.lat;
+  lastLoadedPeaksLon = state.lon;
+}
+
 async function recomputeHorizon() {
   const myNonce = ++computeNonce;
   compass.setLocation(state.lat, state.lon);
@@ -650,12 +673,15 @@ async function recomputeHorizon() {
   if (!datastoreReady) return;
 
   try {
-    const tiles = await datastore.getCachedRelevantTileInfos(state.lat, state.lon, 95);
-    if (tiles.length > 0) {
-      const { missing } = await callWorker({
-        type: 'hasTiles',
-        tileIds: tiles.map((t) => t.id),
-      });
+    await syncWorkerPeaksForCurrentLocation(false);
+    if (myNonce !== computeNonce) return;
+
+    const tileIds = await datastore.getCachedRelevantTileIds(state.lat, state.lon, 95);
+    await callWorker({ type: 'evictTilesExcept', tileIds });
+    if (myNonce !== computeNonce) return;
+
+    if (tileIds.length > 0) {
+      const { missing } = await callWorker({ type: 'hasTiles', tileIds });
       for (const tileId of missing) {
         const gzBuf = await datastore.getCachedDemTileGzBuffer(tileId);
         if (!gzBuf) continue;
@@ -683,7 +709,7 @@ async function recomputeHorizon() {
     updateLocationHud();
 
     if (!result.inCoverage) {
-      showToast('No offline DEM tiles cached for this area — open Settings to download a pack');
+      showToast('No offline maps cached here — open Location → Manage Offline Maps');
     } else if (!(state.locationSource === 'gps' && state.gpsAccuracyM >= 250)) {
       const visibleInRange = getVisibleCountInRange();
       const rangeStr = formatDistance(state.maxDistM, state.distUnit);
@@ -762,6 +788,9 @@ function requestGpsLocation(silentStart = false) {
             : `My GPS (±${acc}m)`;
         saveLastGps(latitude, longitude, acc);
         setLocation(latitude, longitude, label, 'gps', acc);
+        if (awaitingStartupSuggestion) {
+          maybeShowStartupSuggestion();
+        }
         if (!silentStart) closeSheet();
         if (isApprox) {
           showToast(
@@ -837,13 +866,33 @@ async function toggleCompass() {
   await startCompass(false);
 }
 
-// --- Offline Pack Download Manager with Wi-Fi vs Mobile Data Warning ---
+// --- Shared Confirmation / Startup Suggestion Modal & Offline Maps Subpage ---
 
-let pendingDownload = null;
+let pendingModal = null;
+let awaitingStartupSuggestion = false;
+let startupSuggestionTimer = null;
 
-function showDownloadConfirm({ title, body, confirmLabel, altLabel, cancelLabel = 'Wait for Wi-Fi', onConfirm, onAlt }) {
+function showDownloadConfirm({
+  title,
+  body,
+  extraHtml = null,
+  confirmLabel,
+  altLabel = null,
+  browseLabel = null,
+  cancelLabel = 'Wait for Wi-Fi',
+  onConfirm,
+  onAlt = null,
+  onBrowse = null,
+}) {
   dlModalTitle.textContent = title;
   dlModalBody.textContent = body;
+  if (extraHtml) {
+    dlModalExtra.innerHTML = extraHtml;
+    dlModalExtra.classList.remove('hidden');
+  } else {
+    dlModalExtra.innerHTML = '';
+    dlModalExtra.classList.add('hidden');
+  }
   dlConfirmBtn.textContent = confirmLabel;
   dlCancelBtn.textContent = cancelLabel;
   if (altLabel && onAlt) {
@@ -852,195 +901,180 @@ function showDownloadConfirm({ title, body, confirmLabel, altLabel, cancelLabel 
   } else {
     dlAltBtn.classList.add('hidden');
   }
-  pendingDownload = { onConfirm, onAlt };
+  if (browseLabel && onBrowse) {
+    dlBrowseBtn.textContent = browseLabel;
+    dlBrowseBtn.classList.remove('hidden');
+  } else {
+    dlBrowseBtn.classList.add('hidden');
+  }
+  pendingModal = { onConfirm, onAlt, onBrowse };
   downloadModal.classList.remove('hidden');
 }
 
 function closeDownloadModal() {
   downloadModal.classList.add('hidden');
-  pendingDownload = null;
+  pendingModal = null;
 }
 
 dlConfirmBtn.addEventListener('click', async () => {
-  const fn = pendingDownload?.onConfirm;
+  const fn = pendingModal?.onConfirm;
   closeDownloadModal();
   if (fn) await fn();
 });
 
 dlAltBtn.addEventListener('click', async () => {
-  const fn = pendingDownload?.onAlt;
+  const fn = pendingModal?.onAlt;
+  closeDownloadModal();
+  if (fn) await fn();
+});
+
+dlBrowseBtn.addEventListener('click', async () => {
+  const fn = pendingModal?.onBrowse;
   closeDownloadModal();
   if (fn) await fn();
 });
 
 dlCancelBtn.addEventListener('click', closeDownloadModal);
 
-async function executePackDownload(packId) {
-  try {
-    await datastore.downloadPack(packId, ({ label, pct }) => {
-      datastoreProgress.style.width = `${pct}%`;
-      showToast(`${label} (${pct}%)`, true);
-    });
-    const peaksGz = await datastore.getPeaksGzBuffer();
-    if (peaksGz) {
-      const copy = peaksGz.slice(0);
-      await callWorker({ type: 'loadPeaks', gzBuffer: copy }, [copy]);
-    }
-    await refreshDatastoreUi();
-    await recomputeHorizon();
-    showToast('Offline dataset ready');
-  } catch (err) {
-    showToast('Download failed: ' + err.message);
-  }
+async function handleOfflineDataChanged() {
+  await syncWorkerPeaksForCurrentLocation(true);
+  await refreshDatastoreUi();
+  await recomputeHorizon();
 }
 
-async function requestPackDownload(packStatus, isInitialPrompt = false) {
+const packsPage = new PacksPageController({
+  datastore,
+  getState: () => state,
+  showToast,
+  showConfirmModal: showDownloadConfirm,
+  onDataChanged: handleOfflineDataChanged,
+});
+
+openPacksBtn.addEventListener('click', () => {
+  closeSheet();
+  packsPage.open();
+});
+
+// On initial startup with no cached offline maps yet, take current location, assume a 50-mile travel radius,
+// and suggest the exact 50-mile download + overlapping regional packs (respecting Wi-Fi vs Mobile Data).
+async function maybeShowStartupSuggestion() {
+  if (!awaitingStartupSuggestion || !datastoreReady || !datastore.catalog) return;
+  awaitingStartupSuggestion = false;
+  if (startupSuggestionTimer) {
+    clearTimeout(startupSuggestionTimer);
+    startupSuggestionTimer = null;
+  }
+
+  const inst = await datastore.getInstalledState();
+  const plan = datastore.getRadiusPlan(state.lat, state.lon, 50, inst);
   const net = getNetworkInfo();
+  const isMi = state.distUnit === 'mi';
+  const distStr = isMi ? '50 miles' : '80 km';
+
   if (!net.online) {
-    showToast('You are offline — connect to Wi-Fi to download terrain packs');
+    showToast('Offline — connect briefly to download maps for your area', true);
     return;
   }
 
-  const sizeBytes = packStatus.missingBytes > 0 ? packStatus.missingBytes : packStatus.totalBytes;
-  const sizeStr = formatBytesMb(sizeBytes);
-  const statuses = await datastore.getPackStatuses();
-  const smallerPack = statuses.find((p) => p.id !== packStatus.id && !p.installed && p.missingBytes < sizeBytes);
-
-  // Warn on Mobile Data / Data Saver (>1 MB or initial launch), or unverified mobile network (>5 MB or initial launch)
-  const shouldWarn =
-    (net.isCellular && (sizeBytes > 1024 * 1024 || isInitialPrompt)) ||
-    (net.isUnverifiedMobile && (sizeBytes > 5 * 1024 * 1024 || isInitialPrompt));
-  if (shouldWarn) {
-    const altSizeStr = smallerPack ? formatBytesMb(smallerPack.missingBytes || smallerPack.totalBytes) : '';
-    const netText = net.isCellular
-      ? `You are on ${net.label}.`
-      : `Could not confirm Wi-Fi (${net.label}).`;
+  if (!plan.inSupportedRegion) {
     showDownloadConfirm({
-      title: net.isCellular ? 'Mobile Data Download Warning' : 'Confirm Terrain Download',
-      body:
-        `${netText} Downloading "${packStatus.name}" will transfer approximately ${sizeStr}. ` +
-        `Once saved, it works 100% offline with zero data use.`,
-      confirmLabel: `Download (${sizeStr})`,
-      altLabel: smallerPack ? `Use ${smallerPack.name} (${altSizeStr})` : null,
-      cancelLabel: 'Wait for Wi-Fi',
-      onConfirm: () => executePackDownload(packStatus.id),
-      onAlt: smallerPack ? () => executePackDownload(smallerPack.id) : null,
+      title: 'Choose Offline Maps',
+      body: `No offline terrain is downloaded yet. Browse our UK, Ireland, India, and US packs to download maps for your trip (${net.label}).`,
+      confirmLabel: 'Browse Countries & Regions',
+      cancelLabel: 'Later',
+      onConfirm: () => packsPage.open('browse'),
     });
     return;
   }
 
-  await executePackDownload(packStatus.id);
+  const topPack = plan.suggestedPacks[0] || null;
+  const packListHtml = plan.suggestedPacks
+    .slice(0, 3)
+    .map(
+      (p) =>
+        `• <strong>${p.name}</strong> (${formatBytesMb(p.missingBytes || p.totalBytes)} · ${p.totalTiles} tiles)`
+    )
+    .join('<br>');
+
+  const netNote = net.isCellular
+    ? `⚠ You are on ${net.label} — check sizes before downloading.`
+    : `Connected via ${net.label}. Once downloaded, maps work 100% offline.`;
+
+  const extraHtml =
+    `<div><strong>Suggested for ${distStr} travel radius</strong> (${plan.totalTileCount} terrain tiles · ${formatBytesMb(plan.missingBytes)}):</div>` +
+    `<div style="margin-top:4px">${packListHtml || 'Local 30m terrain & named peaks'}</div>`;
+
+  const offerTopPackAlt =
+    topPack && topPack.missingBytes > 0 && Math.abs(topPack.missingBytes - plan.missingBytes) > 1024 * 1024;
+
+  showDownloadConfirm({
+    title: `Suggested Offline Maps (${distStr})`,
+    body: `Based on your location (${state.locationName}), here are the offline terrain & peak packs covering a ${distStr} travel distance. ${netNote}`,
+    extraHtml,
+    confirmLabel: `Download ${distStr} Area (${formatBytesMb(plan.missingBytes)})`,
+    altLabel: offerTopPackAlt
+      ? `Download ${topPack.name} (${formatBytesMb(topPack.missingBytes)})`
+      : null,
+    browseLabel: 'Browse All Regions / Change Radius…',
+    cancelLabel: net.isCellular ? 'Wait for Wi-Fi' : 'Later',
+    onConfirm: async () => {
+      await packsPage.open('near');
+      packsPage._runDownload({
+        label: `${distStr} Around Current Location`,
+        tileIds: plan.tileIds,
+        leafPacks: plan.leafPacks,
+      });
+    },
+    onAlt: offerTopPackAlt
+      ? async () => {
+          await packsPage.open('near');
+          packsPage._runDownload({
+            label: topPack.name,
+            tileIds: topPack.node._tileIds,
+            leafPacks: topPack.node._leafPacks,
+          });
+        }
+      : null,
+    onBrowse: () => packsPage.open('browse'),
+  });
 }
 
 function updateNetworkBadge() {
   const net = getNetworkInfo();
   netBadge.textContent = net.label;
-  netBadge.className = `net-badge ${!net.online ? 'offline' : net.isWifi ? 'wifi' : net.isCellular ? 'cellular' : ''}`;
+  netBadge.className = `net-badge ${
+    !net.online ? 'offline' : net.isWifi ? 'wifi' : net.isCellular ? 'cellular' : ''
+  }`;
+  packsPage.updateNetworkBadge();
 }
 
 async function refreshDatastoreUi() {
   updateNetworkBadge();
   try {
     const sum = await datastore.getCacheSummary();
-    const statuses = await datastore.getPackStatuses();
     const cachedMb = formatBytesMb(sum.cachedBytes);
-    const totalMb = formatBytesMb(sum.totalBytes);
     storageBadge.textContent = sum.persisted ? `${cachedMb} · Persistent` : `${cachedMb} cached`;
 
-    const statusText = sum.ready
-      ? 'Full region cached for offline use'
-      : sum.hasAnyData
-        ? 'Partial region cached offline'
-        : 'No terrain downloaded yet';
+    const statusText = sum.hasAnyData
+      ? `${sum.cachedTiles} DEM tile${sum.cachedTiles === 1 ? '' : 's'} · ${sum.installedLeafCount} region pack${sum.installedLeafCount === 1 ? '' : 's'} offline`
+      : 'No offline terrain downloaded yet';
+    const updNote =
+      sum.outdatedLeafCount > 0
+        ? `<br><strong style="color:var(--pin)">${sum.outdatedLeafCount} pack update${sum.outdatedLeafCount === 1 ? '' : 's'} available (${formatBytesMb(sum.updateBytes)})</strong>`
+        : '';
     datastoreInfo.innerHTML =
-      `<strong>${statusText}</strong><br>` +
-      `${sum.cachedTiles}/${sum.totalTiles} DEM tiles (30m) · ${datastore.manifest?.peaks?.count ?? 0} features · ${cachedMb} / ${totalMb}`;
-    datastoreProgress.style.width = `${Math.round((sum.cachedTiles / Math.max(1, sum.totalTiles)) * 100)}%`;
+      `<strong>${statusText}</strong><br>UK, Ireland, India &amp; US available · Search, browse, or download by radius.${updNote}`;
 
-    packList.innerHTML = '';
-    for (const st of statuses) {
-      const card = document.createElement('div');
-      card.className = `pack-card${st.installed ? ' installed' : ''}`;
-
-      const head = document.createElement('div');
-      head.className = 'pack-head';
-      head.innerHTML =
-        `<span class="pack-name">${st.name}</span>` +
-        `<span class="pack-size">${formatBytesMb(st.totalBytes)}</span>`;
-      card.appendChild(head);
-
-      const desc = document.createElement('div');
-      desc.className = 'pack-desc';
-      desc.textContent = st.description || `${st.totalTiles} tiles`;
-      card.appendChild(desc);
-
-      const actions = document.createElement('div');
-      actions.className = 'pack-actions';
-
-      const statusEl = document.createElement('span');
-      statusEl.className = `pack-status${st.installed && !st.updateAvailable ? ' ok' : ''}`;
-      statusEl.textContent = st.updateAvailable
-        ? `Update available (${formatBytesMb(st.missingBytes)})`
-        : st.installed
-          ? `Downloaded (${st.cachedTiles}/${st.totalTiles} tiles)`
-          : st.cachedTiles > 0
-            ? `${st.cachedTiles}/${st.totalTiles} tiles cached`
-            : 'Not downloaded';
-      actions.appendChild(statusEl);
-
-      const btnGroup = document.createElement('div');
-      btnGroup.style.display = 'flex';
-      btnGroup.style.gap = '6px';
-
-      if (!st.installed || st.updateAvailable) {
-        const dlBtn = document.createElement('button');
-        dlBtn.type = 'button';
-        dlBtn.className = 'pack-btn primary';
-        const deltaStr = formatBytesMb(st.missingBytes || st.totalBytes);
-        dlBtn.textContent = st.updateAvailable ? `Update (${deltaStr})` : `Download (${deltaStr})`;
-        dlBtn.addEventListener('click', () => requestPackDownload(st, false));
-        btnGroup.appendChild(dlBtn);
-      }
-
-      if (st.cachedTiles > 0) {
-        const rmBtn = document.createElement('button');
-        rmBtn.type = 'button';
-        rmBtn.className = 'pack-btn';
-        rmBtn.textContent = 'Remove';
-        rmBtn.addEventListener('click', async () => {
-          const { removedCount, keptPackName } = await datastore.removePack(st.id);
-          await refreshDatastoreUi();
-          showToast(
-            keptPackName
-              ? `Removed ${removedCount} outer tiles (kept ${keptPackName})`
-              : `Removed ${removedCount} tiles from ${st.name}`
-          );
-        });
-        btnGroup.appendChild(rmBtn);
-      }
-
-      actions.appendChild(btnGroup);
-      card.appendChild(actions);
-      packList.appendChild(card);
+    if (sum.outdatedLeafCount > 0) {
+      settingsUpdatesBadge.textContent = `${sum.outdatedLeafCount} Update${sum.outdatedLeafCount === 1 ? '' : 's'}`;
+      settingsUpdatesBadge.classList.remove('hidden');
+    } else {
+      settingsUpdatesBadge.classList.add('hidden');
     }
   } catch (err) {
     datastoreInfo.textContent = 'Offline datastore unavailable: ' + err.message;
   }
 }
-
-clearDataBtn.addEventListener('click', () => {
-  showDownloadConfirm({
-    title: 'Clear Offline Data?',
-    body: 'This removes all cached terrain tiles and named features from your device. You will need a connection to re-download them before going offline.',
-    confirmLabel: 'Clear Offline Cache',
-    cancelLabel: 'Cancel',
-    onConfirm: async () => {
-      await datastore.clearAllOfflineData();
-      await refreshDatastoreUi();
-      showToast('Offline terrain cache cleared');
-    },
-  });
-});
 
 window.addEventListener('online', updateNetworkBadge);
 window.addEventListener('offline', updateNetworkBadge);
@@ -1545,34 +1579,27 @@ async function init() {
     await datastore.init();
     datastoreReady = true;
     const sum = await datastore.getCacheSummary();
-    const net = getNetworkInfo();
 
     if (!sum.hasAnyData) {
-      // First-time launch with no cached terrain yet: warn before downloading on mobile/unverified cellular data
-      const statuses = await datastore.getPackStatuses();
-      const rec = statuses.find((p) => p.recommended) || statuses[0];
-      if (rec) {
-        if (net.isCellular || net.isUnverifiedMobile) {
-          await requestPackDownload(rec, true);
-        } else if (net.online) {
-          await executePackDownload(rec.id);
-        } else {
-          showToast('Offline — connect to Wi-Fi once to download terrain data', true);
-        }
+      // Fresh startup with no offline terrain yet: wait briefly for GPS lock, then suggest packs for a 50-mile travel radius
+      awaitingStartupSuggestion = true;
+      showToast('Finding your location to suggest nearby offline maps…', true);
+      if (state.locationSource === 'gps') {
+        // Already have a GPS fix — suggest immediately
+        await maybeShowStartupSuggestion();
+      } else {
+        startupSuggestionTimer = setTimeout(() => {
+          if (awaitingStartupSuggestion) maybeShowStartupSuggestion();
+        }, 5500);
       }
     } else {
-      // Already cached offline: only auto-refresh small (~240 KB) features pack if NOT on mobile data
-      if (net.online && !net.isCellular && !sum.peaksUpToDate) {
-        try {
-          await datastore.refreshPeaksOnly();
-        } catch { /* keep cached peaks */ }
-      }
-      const peaksGz = await datastore.getPeaksGzBuffer();
-      if (peaksGz) {
-        const copy = peaksGz.slice(0);
-        await callWorker({ type: 'loadPeaks', gzBuffer: copy }, [copy]);
-      }
+      await syncWorkerPeaksForCurrentLocation(true);
       await recomputeHorizon();
+      if (sum.outdatedLeafCount > 0) {
+        showToast(
+          `${sum.outdatedLeafCount} offline map update${sum.outdatedLeafCount === 1 ? '' : 's'} available — open Location → Manage Offline Maps`
+        );
+      }
     }
 
     await refreshDatastoreUi();

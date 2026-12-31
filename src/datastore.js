@@ -1,8 +1,13 @@
-// Multi-pack Offline IndexedDB datastore + Wi-Fi / Mobile Data detector
-// Shares deduplicated 1°x1° Copernicus DEM tiles across regional packs & never downloads silently on cellular.
+// Global Multi-Pack Offline IndexedDB Datastore (v3)
+// - Supports 3-level hierarchy: Country -> Nation/State/Province -> Sub-region
+// - Supports download, update, and removal at ANY hierarchy level OR by X-mile radius around observer
+// - Shares deduplicated 1°x1° DEM tiles across packs (local Copernicus PMD1 + AWS Open Data Skadi 30m HGT)
+// - Detects Wi-Fi vs Mobile Data & never silently downloads tiles over cellular
 
 const DB_NAME = 'peakmatcher-offline-v1';
 const DB_VERSION = 1;
+const DEG = Math.PI / 180;
+const KM_PER_MILE = 1.609344;
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -66,14 +71,49 @@ function idbKeys(db, store) {
 export function formatBytesMb(bytes) {
   if (!bytes || bytes <= 0) return '0 MB';
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 100 * 1024 * 1024) return `${Math.round(bytes / (1024 * 1024))} MB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function parseTileId(tileId) {
+  const m = /^([NS])(\d{2})([EW])(\d{3})$/.exec(tileId);
+  if (!m) return null;
+  const lat = (m[1] === 'S' ? -1 : 1) * parseInt(m[2], 10);
+  const lon = (m[3] === 'W' ? -1 : 1) * parseInt(m[4], 10);
+  return { lat, lon, band: m[1] + m[2] };
+}
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const dLat = (lat2 - lat1) * DEG;
+  const dLon = (lon2 - lon1) * DEG;
+  const a =
+    Math.sin(dLat * 0.5) ** 2 +
+    Math.cos(lat1 * DEG) * Math.cos(lat2 * DEG) * Math.sin(dLon * 0.5) ** 2;
+  return 2 * 6371.0 * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+// Shortest distance in km from point (lat, lon) to rectangle [minLat..maxLat, minLon..maxLon]
+function distToBoxKm(lat, lon, minLat, maxLat, minLon, maxLon) {
+  const cLat = Math.max(minLat, Math.min(maxLat, lat));
+  const cLon = Math.max(minLon, Math.min(maxLon, lon));
+  if (cLat === lat && cLon === lon) return 0;
+  return haversineKm(lat, lon, cLat, cLon);
 }
 
 // Detect Wi-Fi vs Mobile Data (Android Chrome Network Information API)
 export function getNetworkInfo() {
   const online = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
   if (!online) {
-    return { online: false, isWifi: false, isCellular: false, saveData: false, type: 'none', label: 'Offline' };
+    return {
+      online: false,
+      isWifi: false,
+      isCellular: false,
+      isUnverifiedMobile: false,
+      saveData: false,
+      type: 'none',
+      label: 'Offline',
+    };
   }
   const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
   const type = conn?.type || 'unknown';
@@ -85,6 +125,7 @@ export function getNetworkInfo() {
       online: true,
       isWifi: true,
       isCellular: false,
+      isUnverifiedMobile: false,
       saveData,
       type,
       effectiveType: eff,
@@ -97,13 +138,15 @@ export function getNetworkInfo() {
       online: true,
       isWifi: false,
       isCellular: true,
+      isUnverifiedMobile: false,
       saveData,
       type: type === 'cellular' ? 'cellular' : 'save-data',
       effectiveType: eff,
       label: saveData ? `Mobile / Data Saver (${effTag})` : `Mobile Data (${effTag})`,
     };
   }
-  const isMobileUa = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+  const isMobileUa =
+    typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
   return {
     online: true,
     isWifi: false,
@@ -125,282 +168,619 @@ export function getNetworkInfo() {
 export class OfflineDatastore {
   constructor() {
     this.db = null;
-    this.manifest = null;
+    this.catalog = null;
+    this.nodeById = new Map();
+    this.parentById = new Map();
+    this.leafPacks = [];
+    this.leafById = new Map();
+  }
+
+  _indexCatalog(cat) {
+    this.catalog = cat;
+    this.nodeById.clear();
+    this.parentById.clear();
+    this.leafPacks = [];
+    this.leafById.clear();
+
+    const walk = (node, parent, pathNames) => {
+      const breadcrumb = [...pathNames, node.name];
+      node._path = breadcrumb;
+      node._pathStr = breadcrumb.join(' › ');
+      node._parentId = parent ? parent.id : null;
+      this.nodeById.set(node.id, node);
+      if (parent) this.parentById.set(node.id, parent);
+
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        const tileSet = new Set();
+        const leaves = [];
+        let peaksCount = 0;
+        let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+        for (const ch of node.children) {
+          walk(ch, node, breadcrumb);
+          for (const t of ch._tileIds) tileSet.add(t);
+          for (const l of ch._leafPacks) leaves.push(l);
+          peaksCount += ch._peaksCount;
+          if (ch.bbox) {
+            minLat = Math.min(minLat, ch.bbox[0]);
+            minLon = Math.min(minLon, ch.bbox[1]);
+            maxLat = Math.max(maxLat, ch.bbox[2]);
+            maxLon = Math.max(maxLon, ch.bbox[3]);
+          }
+        }
+        node._tileIds = [...tileSet];
+        node._leafPacks = leaves;
+        node._peaksCount = peaksCount;
+        node._isLeaf = false;
+        if (minLat <= maxLat) node.bbox = [minLat, minLon, maxLat, maxLon];
+      } else {
+        node._tileIds = node.tileIds || [];
+        node._leafPacks = [node];
+        node._peaksCount = node.peaksCount || 0;
+        node._isLeaf = true;
+        this.leafPacks.push(node);
+        this.leafById.set(node.id, node);
+      }
+
+      // Compute exact full size (deduplicated DEM tiles + all leaf feature packs)
+      let demBytes = 0;
+      for (const tid of node._tileIds) {
+        const info = cat.tiles?.[tid];
+        if (info) demBytes += info[0] || 0;
+      }
+      let peaksBytes = 0;
+      for (const lp of node._leafPacks) peaksBytes += lp.peaksBytes || 0;
+      node._demBytes = demBytes;
+      node._peaksBytes = peaksBytes;
+      node._totalBytes = demBytes + peaksBytes;
+    };
+
+    for (const root of cat.tree || []) walk(root, null, []);
+  }
+
+  async _fetchCatalogNetwork() {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+    try {
+      const resp = await fetch('./data/catalog.json', { cache: 'no-cache', signal: ctrl?.signal });
+      if (timer) clearTimeout(timer);
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const cat = await resp.json();
+      await idbPut(this.db, 'meta', 'catalog', cat);
+      this._indexCatalog(cat);
+      return cat;
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    }
   }
 
   async init() {
     this.db = await openDb();
     try {
-      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
-      const resp = await fetch('./data/manifest.json', {
-        cache: 'no-cache',
-        signal: ctrl?.signal,
-      });
-      if (timer) clearTimeout(timer);
-      if (resp.ok) {
-        this.manifest = await resp.json();
-        await idbPut(this.db, 'meta', 'manifest', this.manifest);
-        return this.manifest;
-      }
+      return await this._fetchCatalogNetwork();
     } catch {
-      // Offline or timed out — fall through to IndexedDB
+      // Offline or timed out — use cached catalog in IndexedDB
     }
-    const cached = await idbGet(this.db, 'meta', 'manifest');
-    if (!cached) {
-      throw new Error('No offline manifest cached yet. Connect once to download a terrain pack.');
+    const cached = await idbGet(this.db, 'meta', 'catalog');
+    if (cached) {
+      this._indexCatalog(cached);
+      return cached;
     }
-    this.manifest = cached;
-    return cached;
+    throw new Error('Offline catalog not cached yet. Connect briefly to load the region directory.');
   }
 
-  _peaksVersionKey(manifest) {
-    if (!manifest?.peaks) return 'none';
-    return `${manifest.generatedUtc || ''}:${manifest.peaks.count || 0}:${manifest.peaks.bytes || 0}`;
-  }
-
-  getPacks() {
-    if (!this.manifest) return [];
-    if (Array.isArray(this.manifest.packs) && this.manifest.packs.length > 0) {
-      return this.manifest.packs;
-    }
-    // Backwards-compatible fallback for v1 manifest
-    return [
-      {
-        id: 'region-full',
-        name: this.manifest.region || 'Offline Region Pack',
-        description: `All ${this.manifest.tiles?.length || 0} terrain tiles + ${this.manifest.peaks?.count || 0} features`,
-        tileIds: (this.manifest.tiles || []).map((t) => t.id),
-        bytes: this.manifest.totalBytes || 0,
-        recommended: true,
-      },
-    ];
-  }
-
-  _tileInfoMap() {
-    const map = new Map();
-    for (const t of this.manifest?.tiles || []) map.set(t.id, t);
-    return map;
-  }
-
-  async getPackStatuses() {
-    const demKeys = new Set(await idbKeys(this.db, 'dem'));
-    const hasPeaks = Boolean(await idbGet(this.db, 'peaks', 'global-pack'));
-    const cachedPeaksVer = await idbGet(this.db, 'meta', 'peaksVersion');
-    const targetPeaksVer = this._peaksVersionKey(this.manifest);
-    const peaksUpToDate = hasPeaks && cachedPeaksVer === targetPeaksVer;
-    const peaksBytes = this.manifest?.peaks?.bytes || 0;
-    const tileMap = this._tileInfoMap();
-
-    return this.getPacks().map((pack) => {
-      let cachedTiles = 0;
-      let cachedBytes = 0;
-      let missingBytes = 0;
-      let totalBytes = peaksBytes;
-
-      for (const id of pack.tileIds || []) {
-        const info = tileMap.get(id);
-        const b = info?.bytes || 0;
-        totalBytes += b;
-        if (demKeys.has(id)) {
-          cachedTiles++;
-          cachedBytes += b;
-        } else {
-          missingBytes += b;
-        }
-      }
-
-      if (hasPeaks) cachedBytes += peaksBytes;
-      if (!peaksUpToDate) missingBytes += peaksBytes;
-
-      const totalTiles = (pack.tileIds || []).length;
-      const installed = hasPeaks && totalTiles > 0 && cachedTiles >= totalTiles;
-      const updateAvailable = installed && !peaksUpToDate;
-
-      return {
-        ...pack,
-        cachedTiles,
-        totalTiles,
-        cachedBytes,
-        missingBytes,
-        totalBytes,
-        installed,
-        updateAvailable,
-      };
-    });
-  }
-
-  async getCacheSummary() {
+  async getInstalledState() {
+    if (!this.db) return { demSet: new Set(), packVersions: {}, peakKeys: new Set() };
     const demKeys = await idbKeys(this.db, 'dem');
-    const hasPeaks = Boolean(await idbGet(this.db, 'peaks', 'global-pack'));
-    const cachedPeaksVer = await idbGet(this.db, 'meta', 'peaksVersion');
-    const peaksUpToDate = hasPeaks && cachedPeaksVer === this._peaksVersionKey(this.manifest);
-    const totalTiles = this.manifest ? this.manifest.tiles.length : demKeys.length;
-    const cachedTileSet = new Set(demKeys);
-    let cachedBytes = 0;
-    if (this.manifest) {
-      for (const t of this.manifest.tiles) {
-        if (cachedTileSet.has(t.id)) cachedBytes += t.bytes || 0;
-      }
-      if (hasPeaks && this.manifest.peaks) cachedBytes += this.manifest.peaks.bytes || 0;
-    }
-
-    let persisted = false;
-    let quotaBytes = null;
-    try {
-      if (navigator.storage?.persisted) persisted = await navigator.storage.persisted();
-      if (navigator.storage?.estimate) {
-        const est = await navigator.storage.estimate();
-        quotaBytes = est.quota || null;
-      }
-    } catch { /* ignore */ }
-
+    const peakKeys = await idbKeys(this.db, 'peaks');
+    const packVersions = (await idbGet(this.db, 'meta', 'packVersions')) || {};
     return {
-      cachedTiles: demKeys.length,
-      totalTiles,
-      hasPeaks,
-      peaksUpToDate,
-      cachedBytes,
-      totalBytes: this.manifest?.totalBytes || cachedBytes,
-      persisted,
-      quotaBytes,
-      hasAnyData: hasPeaks && demKeys.length > 0,
-      ready: hasPeaks && totalTiles > 0 && demKeys.length >= totalTiles,
+      demSet: new Set(demKeys),
+      peakKeys: new Set(peakKeys),
+      packVersions,
     };
   }
 
-  async refreshPeaksOnly(onProgress) {
-    if (!this.manifest?.peaks?.file) return false;
-    const targetVer = this._peaksVersionKey(this.manifest);
-    const cachedVer = await idbGet(this.db, 'meta', 'peaksVersion');
-    const existing = await idbGet(this.db, 'peaks', 'global-pack');
-    if (existing && cachedVer === targetVer) return false;
+  // Evaluate exact status of any Country / Region / Sub-region node against IndexedDB
+  computeNodeStatus(node, installedState) {
+    const { demSet, peakKeys, packVersions } = installedState;
+    const tiles = this.catalog?.tiles || {};
 
-    onProgress?.({ label: 'Updating named features…', pct: 50 });
-    const resp = await fetch('./' + this.manifest.peaks.file, { cache: 'no-cache' });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    const buf = await resp.arrayBuffer();
-    await idbPut(this.db, 'peaks', 'global-pack', buf);
-    await idbPut(this.db, 'meta', 'peaksVersion', targetVer);
-    onProgress?.({ label: 'Features updated', pct: 100 });
-    return true;
-  }
+    let cachedTiles = 0;
+    let cachedDemBytes = 0;
+    let missingDemBytes = 0;
+    const missingTileIds = [];
 
-  async downloadPack(packId, onProgress) {
-    if (!this.manifest) await this.init();
-    const pack = this.getPacks().find((p) => p.id === packId);
-    if (!pack) throw new Error('Unknown dataset pack: ' + packId);
-
-    const tileMap = this._tileInfoMap();
-    const existingDem = new Set(await idbKeys(this.db, 'dem'));
-    const existingPeaks = Boolean(await idbGet(this.db, 'peaks', 'global-pack'));
-    const cachedPeaksVer = await idbGet(this.db, 'meta', 'peaksVersion');
-    const targetPeaksVer = this._peaksVersionKey(this.manifest);
-    const peaksUpToDate = existingPeaks && cachedPeaksVer === targetPeaksVer;
-
-    const missingTiles = [];
-    let totalToFetch = 0;
-    for (const id of pack.tileIds || []) {
-      const info = tileMap.get(id);
-      if (info && !existingDem.has(id)) {
-        missingTiles.push(info);
-        totalToFetch += info.bytes || 0;
+    for (const tid of node._tileIds) {
+      const bytes = tiles[tid]?.[0] || 0;
+      if (demSet.has(tid)) {
+        cachedTiles++;
+        cachedDemBytes += bytes;
+      } else {
+        missingDemBytes += bytes;
+        missingTileIds.push(tid);
       }
     }
-    const needPeaks = !peaksUpToDate && Boolean(this.manifest.peaks?.file);
-    if (needPeaks) totalToFetch += this.manifest.peaks.bytes || 0;
+
+    let cachedPacks = 0;
+    let cachedPeaksBytes = 0;
+    let missingPeaksBytes = 0;
+    let updateBytes = 0;
+    const missingPacks = [];
+    const updatePacks = [];
+
+    const legacyUpgradeMode =
+      demSet.size > 0 && peakKeys.has('global-pack') && Object.keys(packVersions).length === 0;
+
+    for (const lp of node._leafPacks) {
+      const pBytes = lp.peaksBytes || 0;
+      const hasFile = peakKeys.has(lp.id);
+      const cachedV = packVersions[lp.id];
+      const allTilesInDem = lp._tileIds.length > 0 && lp._tileIds.every((t) => demSet.has(t));
+      if (hasFile) {
+        cachedPacks++;
+        cachedPeaksBytes += pBytes;
+        if (cachedV !== lp.v) {
+          updatePacks.push(lp);
+          updateBytes += pBytes;
+        }
+      } else if (legacyUpgradeMode && allTilesInDem) {
+        cachedPacks++;
+        updatePacks.push(lp);
+        updateBytes += pBytes;
+      } else {
+        missingPacks.push(lp);
+        missingPeaksBytes += pBytes;
+      }
+    }
+
+    const totalTiles = node._tileIds.length;
+    const totalPacks = node._leafPacks.length;
+    const installed = totalTiles > 0 && cachedTiles >= totalTiles && cachedPacks >= totalPacks;
+    const partial = !installed && (cachedTiles > 0 || cachedPacks > 0);
+    const updateAvailable = updatePacks.length > 0;
+    const downloadBytes = missingDemBytes + missingPeaksBytes + updateBytes;
+
+    return {
+      node,
+      id: node.id,
+      name: node.name,
+      level: node.level,
+      pathStr: node._pathStr,
+      isLeaf: node._isLeaf,
+      childCount: node.children ? node.children.length : 0,
+      cachedTiles,
+      totalTiles,
+      cachedPacks,
+      totalPacks,
+      peaksCount: node._peaksCount,
+      totalBytes: node._totalBytes,
+      cachedBytes: cachedDemBytes + cachedPeaksBytes,
+      missingBytes: downloadBytes,
+      updateBytes,
+      missingTileIds,
+      missingPacks,
+      updatePacks,
+      installed,
+      partial,
+      updateAvailable,
+    };
+  }
+
+  async checkForUpdates() {
+    if (!this.db) await this.init();
+    const net = getNetworkInfo();
+    if (!net.online) {
+      return { online: false, updates: [], totalUpdateBytes: 0 };
+    }
+    await this._fetchCatalogNetwork();
+    const inst = await this.getInstalledState();
+    const updates = [];
+    let totalUpdateBytes = 0;
+
+    // Check every installed leaf pack for newer version; also flag legacy v18 users (cached DEM tiles but zero v3 packs)
+    const legacyTilesNoV3Packs = inst.demSet.size > 0 && inst.peakKeys.has('global-pack') && Object.keys(inst.packVersions).length === 0;
+
+    for (const lp of this.leafPacks) {
+      const hasFile = inst.peakKeys.has(lp.id);
+      if (hasFile && inst.packVersions[lp.id] !== lp.v) {
+        updates.push(lp);
+        totalUpdateBytes += lp.peaksBytes || 0;
+      } else if (legacyTilesNoV3Packs) {
+        // Legacy Devon/SW tiles cached -> offer one-tap upgrade to v3 pack(s) covering those tiles
+        const allTilesPresent = lp._tileIds.length > 0 && lp._tileIds.every((t) => inst.demSet.has(t));
+        if (allTilesPresent) {
+          updates.push(lp);
+          totalUpdateBytes += lp.peaksBytes || 0;
+        }
+      }
+    }
+
+    return { online: true, updates, totalUpdateBytes, catalogVersion: this.catalog?.v || '' };
+  }
+
+  async getCacheSummary() {
+    const inst = await this.getInstalledState();
+    const tiles = this.catalog?.tiles || {};
+    let cachedDemBytes = 0;
+    for (const tid of inst.demSet) {
+      cachedDemBytes += tiles[tid]?.[0] || 0;
+    }
+    let cachedPeaksBytes = 0;
+    let installedLeafCount = 0;
+    let outdatedLeafCount = 0;
+    let updateBytes = 0;
+    const legacyTilesNoV3 = inst.demSet.size > 0 && inst.peakKeys.has('global-pack') && Object.keys(inst.packVersions).length === 0;
+
+    for (const lp of this.leafPacks) {
+      const hasFile = inst.peakKeys.has(lp.id);
+      if (hasFile) {
+        cachedPeaksBytes += lp.peaksBytes || 0;
+        installedLeafCount++;
+        if (inst.packVersions[lp.id] !== lp.v) {
+          outdatedLeafCount++;
+          updateBytes += lp.peaksBytes || 0;
+        }
+      } else if (legacyTilesNoV3 && lp._tileIds.length > 0 && lp._tileIds.every((t) => inst.demSet.has(t))) {
+        outdatedLeafCount++;
+        updateBytes += lp.peaksBytes || 0;
+      }
+    }
+
+    let persisted = false;
+    try {
+      if (navigator.storage?.persisted) persisted = await navigator.storage.persisted();
+    } catch { /* ignore */ }
+
+    const hasAnyPeaks = installedLeafCount > 0 || inst.peakKeys.has('global-pack');
+
+    return {
+      cachedTiles: inst.demSet.size,
+      installedLeafCount,
+      outdatedLeafCount,
+      updateBytes,
+      cachedBytes: cachedDemBytes + cachedPeaksBytes,
+      persisted,
+      hasAnyData: inst.demSet.size > 0 && hasAnyPeaks,
+      catalogVersion: this.catalog?.v || '',
+    };
+  }
+
+  // Full-text search across ALL hierarchy levels (Country, Nation/State, County/District, Sub-region, Parks, Cities & Peaks)
+  searchCatalog(query, installedState) {
+    const q = (query || '').trim().toLowerCase();
+    if (!q) return [];
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const scored = [];
+
+    for (const node of this.nodeById.values()) {
+      const nameL = (node.name || '').toLowerCase();
+      const descL = (node.desc || '').toLowerCase();
+      const countiesRaw = node.counties || '';
+      const kwRaw = node.keywords || '';
+      const countiesL = countiesRaw.toLowerCase();
+      const kwL = kwRaw.toLowerCase();
+      const pathL = (node._pathStr || '').toLowerCase();
+      const haystack = `${nameL} ${descL} ${countiesL} ${kwL} ${pathL}`;
+
+      let allMatch = true;
+      for (const tok of tokens) {
+        if (!haystack.includes(tok)) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (!allMatch) continue;
+
+      // Identify specific county/district/place names that matched when not already in the pack title
+      const matchedPlaces = [];
+      const seenPlaces = new Set();
+      let exactPhraseHit = false;
+      let wordBoundaryHit = false;
+      const wordRe = new RegExp(`(^|[\\s,-])${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i');
+
+      for (const src of [countiesRaw, kwRaw]) {
+        if (!src) continue;
+        for (const part of src.split(',')) {
+          const trimmed = part.trim();
+          if (!trimmed) continue;
+          const low = trimmed.toLowerCase();
+          if (low === q) exactPhraseHit = true;
+          if (wordRe.test(trimmed)) wordBoundaryHit = true;
+          if (!nameL.includes(q) && (low.includes(q) || tokens.every((t) => low.includes(t)))) {
+            if (!seenPlaces.has(low) && matchedPlaces.length < 4) {
+              seenPlaces.add(low);
+              matchedPlaces.push(trimmed);
+            }
+          }
+        }
+      }
+
+      let score = 0;
+      if (nameL === q) score += 260;
+      else if (exactPhraseHit) score += 210;
+      else if (nameL.startsWith(q)) score += 140;
+      else if (nameL.includes(q)) score += 95;
+      if (wordBoundaryHit) score += 60;
+      if (countiesL.includes(q)) score += 75;
+      if (kwL.includes(q)) score += 55;
+      if (descL.includes(q)) score += 35;
+      if (node.level === 'subregion') score += 18;
+      else if (node.level === 'region') score += 12;
+
+      const status = this.computeNodeStatus(node, installedState);
+      status.matchedPlaces = matchedPlaces;
+      scored.push({ score, status });
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.status.totalBytes - b.status.totalBytes);
+    return scored.slice(0, 60).map((s) => s.status);
+  }
+
+  // Compute exact tiles + suggested regional packs for an X-mile travel radius around (lat, lon)
+  getRadiusPlan(lat, lon, radiusMiles, installedState) {
+    const radiusKm = Math.max(5, radiusMiles) * KM_PER_MILE;
+    const tiles = this.catalog?.tiles || {};
+    const { demSet, peakKeys, packVersions } = installedState;
+
+    // Include tiles overlapping travel radius around observer
+    const tileIds = [];
+    for (const tid of Object.keys(tiles)) {
+      const p = parseTileId(tid);
+      if (!p) continue;
+      const d = distToBoxKm(lat, lon, p.lat, p.lat + 1, p.lon, p.lon + 1);
+      if (d <= radiusKm) {
+        tileIds.push(tid);
+      }
+    }
+    tileIds.sort();
+    const tileSet = new Set(tileIds);
+
+    // Find overlapping leaf packs & score by overlap + proximity
+    const overlapping = [];
+    for (const lp of this.leafPacks) {
+      let overlap = 0;
+      for (const tid of lp._tileIds) {
+        if (tileSet.has(tid)) overlap++;
+      }
+      if (overlap === 0) continue;
+      const b = lp.bbox;
+      const dBox = b ? distToBoxKm(lat, lon, b[0], b[2], b[1], b[3]) : 9999;
+      if (dBox <= radiusKm + 25) {
+        overlapping.push({ lp, overlap, dBox });
+      }
+    }
+    overlapping.sort((a, b) => a.dBox - b.dBox || b.overlap - a.overlap);
+
+    const leafPacks = overlapping.map((o) => o.lp);
+    let totalBytes = 0;
+    let missingBytes = 0;
+    let cachedTileCount = 0;
+    const missingTileIds = [];
+    for (const tid of tileIds) {
+      const b = tiles[tid]?.[0] || 0;
+      totalBytes += b;
+      if (demSet.has(tid)) cachedTileCount++;
+      else {
+        missingBytes += b;
+        missingTileIds.push(tid);
+      }
+    }
+    const missingPacks = [];
+    const updatePacks = [];
+    for (const lp of leafPacks) {
+      const b = lp.peaksBytes || 0;
+      totalBytes += b;
+      if (!peakKeys.has(lp.id)) {
+        missingPacks.push(lp);
+        missingBytes += b;
+      } else if (packVersions[lp.id] !== lp.v) {
+        updatePacks.push(lp);
+        missingBytes += b;
+      }
+    }
+
+    const suggestedPacks = overlapping
+      .slice(0, 5)
+      .map((o) => ({
+        ...this.computeNodeStatus(o.lp, installedState),
+        distKm: Math.round(o.dBox),
+      }));
+
+    return {
+      lat,
+      lon,
+      radiusMiles,
+      radiusKm: Math.round(radiusKm),
+      inSupportedRegion: tileIds.length > 0,
+      tileIds,
+      missingTileIds,
+      cachedTileCount,
+      totalTileCount: tileIds.length,
+      leafPacks,
+      missingPacks,
+      updatePacks,
+      totalBytes,
+      missingBytes,
+      ready: tileIds.length > 0 && missingTileIds.length === 0 && missingPacks.length === 0 && updatePacks.length === 0,
+      suggestedPacks,
+    };
+  }
+
+  _tileUrl(tileId) {
+    const info = this.catalog?.tiles?.[tileId];
+    if (info && info[1] === 1) {
+      return `${this.catalog.localDemBaseUrl || './data/dem'}/${tileId}.dem.gz`;
+    }
+    const parsed = parseTileId(tileId);
+    const base = this.catalog?.skadiBaseUrl || 'https://elevation-tiles-prod.s3.amazonaws.com/skadi';
+    return `${base}/${parsed.band}/${tileId}.hgt.gz`;
+  }
+
+  // Download missing/outdated feature packs + missing DEM tiles (deduplicated) with live progress & cancel support
+  async downloadSelection({ tileIds = [], leafPacks = [], label = 'Offline Maps' }, onProgress, abortSignal) {
+    if (!this.catalog) await this.init();
+    const inst = await this.getInstalledState();
+    const tiles = this.catalog.tiles || {};
+
+    const packsToFetch = [];
+    let totalToFetch = 0;
+    for (const lp of leafPacks) {
+      if (!inst.peakKeys.has(lp.id) || inst.packVersions[lp.id] !== lp.v) {
+        packsToFetch.push(lp);
+        totalToFetch += lp.peaksBytes || 0;
+      }
+    }
+
+    const tilesToFetch = [];
+    for (const tid of tileIds) {
+      if (!inst.demSet.has(tid) && tiles[tid]) {
+        tilesToFetch.push(tid);
+        totalToFetch += tiles[tid][0] || 0;
+      }
+    }
+
+    const totalItems = packsToFetch.length + tilesToFetch.length;
+    if (totalItems === 0) {
+      onProgress?.({ label: `${label} already up to date`, pct: 100, doneBytes: 0, totalBytes: 0, doneItems: 0, totalItems: 0 });
+      return await this.getCacheSummary();
+    }
 
     let doneBytes = 0;
+    let doneItems = 0;
     const denom = Math.max(1, totalToFetch);
-    const report = (label) => {
+    const report = (text) => {
       onProgress?.({
-        label,
+        label: text,
         doneBytes,
         totalBytes: totalToFetch,
+        doneItems,
+        totalItems,
         pct: Math.min(100, Math.round((doneBytes / denom) * 100)),
       });
     };
 
-    if (needPeaks) {
-      report('Downloading named features…');
-      const resp = await fetch('./' + this.manifest.peaks.file, { cache: 'no-cache' });
-      if (!resp.ok) throw new Error('Failed to fetch features: HTTP ' + resp.status);
+    const packVersions = { ...inst.packVersions };
+
+    for (const lp of packsToFetch) {
+      if (abortSignal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+      report(`Features: ${lp.name} (${formatBytesMb(lp.peaksBytes)})`);
+      const resp = await fetch('./' + lp.peaksFile, { cache: 'no-cache', signal: abortSignal });
+      if (!resp.ok) throw new Error(`Failed to fetch ${lp.name} features (HTTP ${resp.status})`);
       const buf = await resp.arrayBuffer();
-      await idbPut(this.db, 'peaks', 'global-pack', buf);
-      await idbPut(this.db, 'meta', 'peaksVersion', targetPeaksVer);
-      doneBytes += this.manifest.peaks.bytes || buf.byteLength;
-      report('Features cached');
+      await idbPut(this.db, 'peaks', lp.id, buf);
+      packVersions[lp.id] = lp.v;
+      await idbPut(this.db, 'meta', 'packVersions', packVersions);
+      doneBytes += lp.peaksBytes || buf.byteLength;
+      doneItems++;
+      report(`Saved ${lp.name} features`);
     }
 
-    for (const tile of missingTiles) {
-      report(`Downloading ${tile.id} (${formatBytesMb(tile.bytes)})…`);
-      const resp = await fetch('./' + tile.file);
-      if (!resp.ok) throw new Error(`Failed to fetch DEM tile ${tile.id}: HTTP ${resp.status}`);
+    for (const tid of tilesToFetch) {
+      if (abortSignal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+      const expectedBytes = tiles[tid]?.[0] || 0;
+      const sourceTag = tiles[tid]?.[1] === 1 ? 'Copernicus' : '30m DEM';
+      report(`Terrain ${tid} (${formatBytesMb(expectedBytes)} · ${sourceTag})`);
+      const resp = await fetch(this._tileUrl(tid), { signal: abortSignal });
+      if (!resp.ok) throw new Error(`Failed to fetch DEM tile ${tid} (HTTP ${resp.status})`);
       const buf = await resp.arrayBuffer();
-      await idbPut(this.db, 'dem', tile.id, buf);
-      doneBytes += tile.bytes || buf.byteLength;
-      report(`Cached ${tile.id}`);
+      await idbPut(this.db, 'dem', tid, buf);
+      doneBytes += expectedBytes || buf.byteLength;
+      doneItems++;
+      report(`Cached ${tid} (${doneItems}/${totalItems})`);
     }
 
     if (navigator.storage?.persist) {
       try { await navigator.storage.persist(); } catch { /* ignore */ }
     }
 
-    report('Pack ready offline');
+    report(`${label} ready offline`);
     return await this.getCacheSummary();
   }
 
-  async removePack(packId) {
-    const pack = this.getPacks().find((p) => p.id === packId);
-    if (!pack) return { removedCount: 0, keptPackName: null };
-    // Remove tiles in this pack that are not required by another smaller installed pack
-    const statuses = await this.getPackStatuses();
+  async removeSelection({ tileIds = [], leafPacks = [] }) {
+    const inst = await this.getInstalledState();
+    const removePackIds = new Set(leafPacks.map((lp) => lp.id));
+    const packVersions = { ...inst.packVersions };
+
+    // Remove targeted leaf feature packs
+    let removedPacks = 0;
+    for (const pid of removePackIds) {
+      if (inst.peakKeys.has(pid)) {
+        await idbDelete(this.db, 'peaks', pid);
+        removedPacks++;
+      }
+      delete packVersions[pid];
+    }
+    await idbPut(this.db, 'meta', 'packVersions', packVersions);
+
+    // Keep DEM tiles still referenced by ANY remaining installed leaf pack
     const keepTiles = new Set();
-    let keptPackName = null;
-    for (const st of statuses) {
-      if (st.id !== packId && st.installed && st.totalTiles < (pack.tileIds || []).length) {
-        keptPackName = st.name;
-        for (const tid of st.tileIds || []) keepTiles.add(tid);
+    for (const lp of this.leafPacks) {
+      if (!removePackIds.has(lp.id) && inst.peakKeys.has(lp.id)) {
+        for (const tid of lp._tileIds) keepTiles.add(tid);
       }
     }
-    let removedCount = 0;
-    for (const tid of pack.tileIds || []) {
-      if (!keepTiles.has(tid)) {
+
+    let removedTiles = 0;
+    for (const tid of tileIds) {
+      if (inst.demSet.has(tid) && !keepTiles.has(tid)) {
         await idbDelete(this.db, 'dem', tid);
-        removedCount++;
+        removedTiles++;
       }
     }
-    return { removedCount, keptPackName };
+
+    return { removedTiles, removedPacks };
   }
 
   async clearAllOfflineData() {
     await idbClear(this.db, 'dem');
     await idbClear(this.db, 'peaks');
+    await idbDelete(this.db, 'meta', 'packVersions');
     await idbDelete(this.db, 'meta', 'peaksVersion');
   }
 
-  async getPeaksGzBuffer() {
-    return (await idbGet(this.db, 'peaks', 'global-pack')) || null;
-  }
-
-  // Returns ONLY cached tiles intersecting observer's 95km radius (never triggers hidden mobile-data downloads)
-  async getCachedRelevantTileInfos(lat, lon, maxRangeKm = 95) {
-    if (!this.db || !this.manifest?.tiles) return [];
-    const cachedKeys = new Set(await idbKeys(this.db, 'dem'));
-    const dLat = maxRangeKm / 111.0;
-    const dLon = maxRangeKm / (111.0 * Math.max(0.15, Math.cos((lat * Math.PI) / 180)));
-    const minLat = lat - dLat;
-    const maxLat = lat + dLat;
-    const minLon = lon - dLon;
-    const maxLon = lon + dLon;
-
-    return this.manifest.tiles.filter((t) => {
-      if (!cachedKeys.has(t.id)) return false;
-      return (t.lat + 1) >= minLat && t.lat <= maxLat && (t.lon + 1) >= minLon && t.lon <= maxLon;
-    });
+  // Returns ONLY cached DEM tile IDs intersecting observer's 95 km radius (zero stealth downloads)
+  async getCachedRelevantTileIds(lat, lon, maxRangeKm = 95) {
+    if (!this.db) return [];
+    const cachedKeys = await idbKeys(this.db, 'dem');
+    const result = [];
+    for (const tid of cachedKeys) {
+      const p = parseTileId(tid);
+      if (!p) continue;
+      if (distToBoxKm(lat, lon, p.lat, p.lat + 1, p.lon, p.lon + 1) <= maxRangeKm) {
+        result.push(tid);
+      }
+    }
+    return result;
   }
 
   async getCachedDemTileGzBuffer(tileId) {
+    if (!this.db) return null;
     return (await idbGet(this.db, 'dem', tileId)) || null;
+  }
+
+  // Returns cached feature pack buffers whose bbox intersects observer's 100 km horizon window
+  async getCachedPeaksBuffersNear(lat, lon, maxRangeKm = 100) {
+    if (!this.db) return [];
+    const peakKeys = new Set(await idbKeys(this.db, 'peaks'));
+    const buffers = [];
+
+    for (const lp of this.leafPacks) {
+      if (!peakKeys.has(lp.id)) continue;
+      const b = lp.bbox;
+      if (!b || distToBoxKm(lat, lon, b[0], b[2], b[1], b[3]) <= maxRangeKm) {
+        const buf = await idbGet(this.db, 'peaks', lp.id);
+        if (buf) buffers.push(buf);
+      }
+    }
+
+    // Legacy v18 fallback if user still has old 'global-pack' cached and no v3 packs yet
+    if (buffers.length === 0 && peakKeys.has('global-pack')) {
+      const legacy = await idbGet(this.db, 'peaks', 'global-pack');
+      if (legacy) buffers.push(legacy);
+    }
+
+    return buffers;
   }
 }

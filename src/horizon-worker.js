@@ -1,5 +1,5 @@
-// Web Worker: Decompresses PMD1 DEM tiles & computes 360° 8-band horizon + visible terrain/coastal features
-// Uses Earth curvature + atmospheric refraction (R_eff ≈ 7,323 km) and computes auto sea-horizon range from observer height.
+// Web Worker: Decompresses Copernicus PMD1 & AWS Skadi HGT 30m DEM tiles, merges multi-pack named peaks,
+// and computes 360° 9-band horizons + visible terrain/coastal features (R_eff ≈ 7,323 km).
 
 const DEG = Math.PI / 180;
 const RAD = 180 / Math.PI;
@@ -94,6 +94,55 @@ function decodePmd1(rawBuf) {
   }
 
   return { width, height, minLat, maxLat, minLon, maxLon, data: out };
+}
+
+// Parse tileId like "N50W005" or "S12E045" -> { minLat, maxLat, minLon, maxLon }
+function parseTileIdBounds(tileId) {
+  const m = /^([NS])(\d{2})([EW])(\d{3})$/i.exec(tileId || '');
+  if (!m) throw new Error('Invalid DEM tile ID: ' + tileId);
+  const minLat = (m[1].toUpperCase() === 'S' ? -1 : 1) * parseInt(m[2], 10);
+  const minLon = (m[3].toUpperCase() === 'W' ? -1 : 1) * parseInt(m[4], 10);
+  return { minLat, maxLat: minLat + 1, minLon, maxLon: minLon + 1 };
+}
+
+// Decode AWS Open Data Skadi / SRTM .hgt (big-endian Int16, 3601x3601 30m or 1201x1201 90m).
+// Downsamples 3601x3601 -> 1801x1801 (~55m) in RAM so 9 active tiles stay under ~60 MB on mobile phones.
+function decodeHgt(rawBuf, tileId) {
+  const { minLat, maxLat, minLon, maxLon } = parseTileIdBounds(tileId);
+  const totalSamples = rawBuf.byteLength >>> 1;
+  const srcDim = Math.round(Math.sqrt(totalSamples));
+  if (srcDim * srcDim !== totalSamples || (srcDim !== 3601 && srcDim !== 1201)) {
+    throw new Error(`Unexpected HGT size (${rawBuf.byteLength} bytes) for ${tileId}`);
+  }
+  const dv = new DataView(rawBuf);
+  const stride = srcDim === 3601 ? 2 : 1;
+  const dstDim = stride === 2 ? 1801 : srcDim;
+  const out = new Int16Array(dstDim * dstDim);
+
+  for (let y = 0; y < dstDim; y++) {
+    const srcRow = (y * stride) * srcDim;
+    const dstRow = y * dstDim;
+    for (let x = 0; x < dstDim; x++) {
+      const val = dv.getInt16((srcRow + x * stride) << 1, false);
+      out[dstRow + x] = val === -32768 ? 0 : val;
+    }
+  }
+  return { width: dstDim, height: dstDim, minLat, maxLat, minLon, maxLon, data: out };
+}
+
+function decodeDemTile(rawBuf, tileId) {
+  if (rawBuf.byteLength >= 32) {
+    const dv = new DataView(rawBuf);
+    if (
+      dv.getUint8(0) === 0x50 && // 'P'
+      dv.getUint8(1) === 0x4d && // 'M'
+      dv.getUint8(2) === 0x44 && // 'D'
+      dv.getUint8(3) === 0x31    // '1'
+    ) {
+      return decodePmd1(rawBuf);
+    }
+  }
+  return decodeHgt(rawBuf, tileId);
 }
 
 let activeTileGrid = new Map();
@@ -398,14 +447,52 @@ self.onmessage = async (e) => {
       return;
     }
 
+    if (msg.type === 'loadPeaksPacks') {
+      const buffers = msg.buffers || [];
+      const merged = [];
+      const seen = new Set();
+      for (let i = 0; i < buffers.length; i++) {
+        if (!buffers[i]) continue;
+        const raw = await gunzipBuffer(buffers[i]);
+        const text = new TextDecoder().decode(raw);
+        const parsed = JSON.parse(text);
+        const arr = parsed.peaks || [];
+        for (let j = 0; j < arr.length; j++) {
+          const p = arr[j];
+          const name = p.length >= 6 ? p[5] : p[4];
+          const key = `${Math.round(p[0] * 1000)}:${Math.round(p[1] * 1000)}:${name}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(p);
+        }
+      }
+      cachedPeaks = merged;
+      self.postMessage({ id: msg.id, ok: true, count: cachedPeaks.length });
+      return;
+    }
+
     if (msg.type === 'loadTile') {
       if (!demCache.has(msg.tileId) && msg.gzBuffer) {
         const raw = await gunzipBuffer(msg.gzBuffer);
-        const grid = decodePmd1(raw);
+        const grid = decodeDemTile(raw, msg.tileId);
         demCache.set(msg.tileId, grid);
         rebuildActiveTileGrid();
       }
       self.postMessage({ id: msg.id, ok: true, tileId: msg.tileId });
+      return;
+    }
+
+    if (msg.type === 'evictTilesExcept') {
+      const keep = new Set(msg.tileIds || []);
+      let changed = false;
+      for (const tid of [...demCache.keys()]) {
+        if (!keep.has(tid)) {
+          demCache.delete(tid);
+          changed = true;
+        }
+      }
+      if (changed) rebuildActiveTileGrid();
+      self.postMessage({ id: msg.id, ok: true, loadedCount: demCache.size });
       return;
     }
 
