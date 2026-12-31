@@ -501,26 +501,87 @@ function setLocation(lat, lon, name, source, optionalBearing = null) {
   recomputeHorizon();
 }
 
+let gpsWatchId = null;
+let gpsWatchStopTimer = null;
+
+function stopGpsWatch() {
+  if (gpsWatchId !== null && navigator.geolocation) {
+    navigator.geolocation.clearWatch(gpsWatchId);
+    gpsWatchId = null;
+  }
+  if (gpsWatchStopTimer !== null) {
+    clearTimeout(gpsWatchStopTimer);
+    gpsWatchStopTimer = null;
+  }
+}
+
 function requestGpsLocation() {
   if (!navigator.geolocation) {
     showToast('Geolocation not supported by this browser');
     return;
   }
-  showToast('Requesting GPS location…', true);
-  navigator.geolocation.getCurrentPosition(
+  stopGpsWatch();
+  showToast('Acquiring GPS satellites… (up to 45s offline)', true);
+
+  let gotFix = false;
+  let bestAcc = Infinity;
+
+  gpsWatchStopTimer = setTimeout(() => {
+    if (!gotFix) {
+      showToast('GPS timed out — check clear sky or warm GPS in Maps');
+    }
+    stopGpsWatch();
+  }, 45000);
+
+  gpsWatchId = navigator.geolocation.watchPosition(
     (pos) => {
       const { latitude, longitude, accuracy } = pos.coords;
-      setLocation(latitude, longitude, `My GPS (±${Math.round(accuracy)}m)`, 'gps');
-      closeSheet();
+      const acc = Math.round(accuracy || 0);
+      const movedM = gotFix
+        ? Math.hypot(
+            (latitude - state.lat) * 111320,
+            (longitude - state.lon) * 111320 * Math.cos((latitude * Math.PI) / 180)
+          )
+        : Infinity;
+
+      if (!gotFix || (acc > 0 && acc < bestAcc * 0.7) || movedM > 25) {
+        gotFix = true;
+        if (acc > 0) bestAcc = Math.min(bestAcc, acc);
+        setLocation(latitude, longitude, `My GPS (±${acc}m)`, 'gps');
+        closeSheet();
+      }
+
+      // Stop watching once we have a tight satellite lock to conserve battery
+      if (acc > 0 && acc <= 25) {
+        stopGpsWatch();
+      }
     },
     (err) => {
-      const msg =
-        err.code === 1
-          ? 'Location permission denied (using Devon preset)'
-          : 'GPS unavailable (check HTTPS / location services)';
-      showToast(msg);
+      if (err.code === 1) {
+        stopGpsWatch();
+        showToast('Location blocked — check Chrome Site Settings → Location');
+      } else if (err.code === 2) {
+        if (!gotFix) {
+          showToast('Waiting for GPS signal (check Android Location is on)…', true);
+        }
+      } else if (err.code === 3) {
+        if (!gotFix) {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              const { latitude, longitude, accuracy } = pos.coords;
+              setLocation(latitude, longitude, `My GPS (±${Math.round(accuracy)}m)`, 'gps');
+              closeSheet();
+            },
+            () => {
+              showToast('GPS timed out — step into clear sky or warm GPS in Maps');
+            },
+            { enableHighAccuracy: false, timeout: 10000, maximumAge: 120000 }
+          );
+        }
+        stopGpsWatch();
+      }
     },
-    { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 }
+    { enableHighAccuracy: true, timeout: 45000, maximumAge: 30000 }
   );
 }
 
