@@ -52,15 +52,22 @@ export class OfflineDatastore {
 
   async init() {
     this.db = await openDb();
+    // Try network manifest with a 4s timeout so weak hillside signal never hangs offline launch
     try {
-      const resp = await fetch('./data/manifest.json', { cache: 'no-cache' });
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+      const resp = await fetch('./data/manifest.json', {
+        cache: 'no-cache',
+        signal: ctrl?.signal,
+      });
+      if (timer) clearTimeout(timer);
       if (resp.ok) {
         this.manifest = await resp.json();
         await idbPut(this.db, 'meta', 'manifest', this.manifest);
         return this.manifest;
       }
     } catch {
-      // Offline — fall through to IndexedDB
+      // Offline or timed out — fall through to IndexedDB
     }
     const cached = await idbGet(this.db, 'meta', 'manifest');
     if (!cached) {
@@ -87,12 +94,18 @@ export class OfflineDatastore {
       }
       if (hasPeaks && this.manifest.peaks) cachedBytes += this.manifest.peaks.bytes || 0;
     }
+    let persisted = false;
+    try {
+      if (navigator.storage?.persisted) persisted = await navigator.storage.persisted();
+    } catch { /* ignore */ }
+
     return {
       cachedTiles: demKeys.length,
       totalTiles,
       hasPeaks,
       cachedBytes,
       totalBytes: this.manifest?.totalBytes || cachedBytes,
+      persisted,
       ready: hasPeaks && totalTiles > 0 && demKeys.length >= totalTiles,
     };
   }

@@ -3,22 +3,84 @@ import { CompassController } from './compass.js';
 import { PanoramaRenderer, formatCardinal, formatDistance, CATEGORY_NAMES } from './renderer.js';
 import { DEVON_PRESETS } from './presets.js';
 
+const M_PER_MILE = 1609.344;
 const DIST_CYCLE_KM = [null, 5, 10, 20, 40, 95]; // null = Auto from observer height
+const DIST_CYCLE_MI = [null, 3, 6, 12, 25, 59];
+
+const SETTINGS_KEY = 'peakmatcher-settings-v1';
+const DEFAULT_SETTINGS = {
+  distUnit: 'km',
+  showHidden: false,
+  autoRange: true,
+  maxDistM: 22000,
+  fovDeg: 62,
+  calibrationOffsetDeg: 0,
+  eyeHeightM: 2,
+  reliefMode: 'relative', // 'relative' (auto >=25% canvas height) | 'true' (1:1 optical)
+  theme: 'light',
+};
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    const parsed = JSON.parse(raw);
+    return {
+      distUnit: parsed.distUnit === 'mi' ? 'mi' : 'km',
+      showHidden: Boolean(parsed.showHidden),
+      autoRange: typeof parsed.autoRange === 'boolean' ? parsed.autoRange : true,
+      maxDistM: typeof parsed.maxDistM === 'number' ? Math.max(1000, Math.min(95000, parsed.maxDistM)) : 22000,
+      fovDeg: typeof parsed.fovDeg === 'number' ? Math.max(28, Math.min(110, parsed.fovDeg)) : 62,
+      calibrationOffsetDeg:
+        typeof parsed.calibrationOffsetDeg === 'number'
+          ? Math.max(-90, Math.min(90, parsed.calibrationOffsetDeg))
+          : 0,
+      eyeHeightM: typeof parsed.eyeHeightM === 'number' ? Math.max(2, Math.min(100, parsed.eyeHeightM)) : 2,
+      reliefMode: parsed.reliefMode === 'true' ? 'true' : 'relative',
+      theme: parsed.theme === 'dark' ? 'dark' : 'light',
+    };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function saveSettings() {
+  try {
+    const payload = {
+      distUnit: state.distUnit,
+      showHidden: state.showHidden,
+      autoRange: state.autoRange,
+      maxDistM: state.maxDistM,
+      fovDeg: Math.round(state.fovDeg),
+      calibrationOffsetDeg: Math.round(compass.calibrationOffsetDeg),
+      eyeHeightM: state.eyeHeightM,
+      reliefMode: state.reliefMode,
+      theme: state.theme,
+    };
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage errors (private mode, etc.)
+  }
+}
+
+const initialSettings = loadSettings();
 
 const state = {
   lat: DEVON_PRESETS[0].lat,
   lon: DEVON_PRESETS[0].lon,
   locationName: DEVON_PRESETS[0].name,
   locationSource: 'preset',
-  eyeHeightM: 2,
+  eyeHeightM: initialSettings.eyeHeightM,
   headingDeg: DEVON_PRESETS[0].initialBearing,
   pitchDeg: 0,
-  fovDeg: 62,
-  reliefMode: 'relative', // 'relative' (auto >=25% canvas height) | 'true' (1:1 optical)
-  autoRange: true,
-  maxDistM: 22000,
+  fovDeg: initialSettings.fovDeg,
+  reliefMode: initialSettings.reliefMode,
+  distUnit: initialSettings.distUnit,
+  showHidden: initialSettings.showHidden,
+  autoRange: initialSettings.autoRange,
+  maxDistM: initialSettings.maxDistM,
   compassActive: false,
-  theme: 'light',
+  theme: initialSettings.theme,
   selectedPeak: null,
   lastCompute: null,
 };
@@ -41,7 +103,10 @@ const selectedName = document.getElementById('selected-name');
 const selectedMeta = document.getElementById('selected-meta');
 const selectedFacts = document.getElementById('selected-facts');
 const selectedDesc = document.getElementById('selected-desc');
+const selectedCoordsBtn = document.getElementById('selected-coords-btn');
+const selectedCoordsMenu = document.getElementById('selected-coords-menu');
 const selectedMapsLink = document.getElementById('selected-maps-link');
+const selectedCopyBtn = document.getElementById('selected-copy-btn');
 const selectedCoords = document.getElementById('selected-coords');
 const selectedWikiLink = document.getElementById('selected-wiki-link');
 const selectedClose = document.getElementById('selected-close');
@@ -51,7 +116,14 @@ const sheetBackdrop = document.getElementById('sheet-backdrop');
 const sheetClose = document.getElementById('sheet-close');
 const presetGrid = document.getElementById('preset-grid');
 const sheetGpsBtn = document.getElementById('sheet-gps-btn');
+const sheetCoordsBtn = document.getElementById('sheet-coords-btn');
+const sheetCoordsMenu = document.getElementById('sheet-coords-menu');
 const sheetMapsLink = document.getElementById('sheet-maps-link');
+const sheetCopyBtn = document.getElementById('sheet-copy-btn');
+const unitKmBtn = document.getElementById('unit-km-btn');
+const unitMiBtn = document.getElementById('unit-mi-btn');
+const losVisibleBtn = document.getElementById('los-visible-btn');
+const losHiddenBtn = document.getElementById('los-hidden-btn');
 const latInput = document.getElementById('lat-input');
 const lonInput = document.getElementById('lon-input');
 const coordGoBtn = document.getElementById('coord-go-btn');
@@ -65,6 +137,8 @@ const calSlider = document.getElementById('cal-slider');
 const calVal = document.getElementById('cal-val');
 const eyeSlider = document.getElementById('eye-slider');
 const eyeVal = document.getElementById('eye-val');
+const resetSettingsBtn = document.getElementById('reset-settings-btn');
+const installAppBtn = document.getElementById('install-app-btn');
 const datastoreInfo = document.getElementById('datastore-info');
 const datastoreProgress = document.getElementById('datastore-progress');
 const syncBtn = document.getElementById('sync-btn');
@@ -123,23 +197,129 @@ function getVisibleCountInRange() {
   let n = 0;
   const arr = state.lastCompute.peaks;
   for (let i = 0; i < arr.length; i++) {
-    if (arr[i].distM <= state.maxDistM) n++;
+    const p = arr[i];
+    if (p.occluded && !state.showHidden) continue;
+    if (p.distM <= state.maxDistM) n++;
   }
   return n;
 }
 
 function updateDistanceUi() {
-  const km = Math.round(state.maxDistM / 1000);
-  distBtn.textContent = state.autoRange ? `Auto ${km}km` : `${km}km`;
+  const isMi = state.distUnit === 'mi';
+  const unitFactor = isMi ? M_PER_MILE : 1000;
+  const suffix = isMi ? 'mi' : 'km';
+  const maxUnitVal = isMi ? 59 : 95;
+  const minUnitVal = isMi ? 1 : 2;
+  const val = Math.max(minUnitVal, Math.min(maxUnitVal, Math.round(state.maxDistM / unitFactor)));
+
+  distBtn.textContent = state.autoRange ? `Auto ${val}${suffix}` : `${val}${suffix}`;
   distBtn.classList.toggle('active', !state.autoRange);
-  distSlider.value = km;
-  distVal.textContent = state.autoRange ? `Auto (${km}km)` : `${km}km`;
+  distSlider.min = String(minUnitVal);
+  distSlider.max = String(maxUnitVal);
+  distSlider.value = String(val);
+  distVal.textContent = state.autoRange ? `Auto (${val}${suffix})` : `${val}${suffix}`;
   distAutoBtn.classList.toggle('active', state.autoRange);
+  unitKmBtn.classList.toggle('active', !isMi);
+  unitMiBtn.classList.toggle('active', isMi);
 
   if (state.lastCompute) {
-    const autoKm = (state.lastCompute.autoMaxDistM / 1000).toFixed(1);
-    distHint.textContent = `Clear-air horizon from ${state.lastCompute.obsEle}m ASL ≈ ${autoKm} km`;
+    const autoVal = (state.lastCompute.autoMaxDistM / unitFactor).toFixed(1);
+    distHint.textContent = `Clear-air horizon from ${state.lastCompute.obsEle}m ASL ≈ ${autoVal} ${suffix}`;
   }
+}
+
+async function copyCoordsToClipboard(lat, lon) {
+  const text = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      throw new Error('Clipboard API unavailable');
+    }
+    showToast(`Copied ${text}`);
+  } catch {
+    // Fallback for older mobile WebViews / non-clipboard contexts
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast(`Copied ${text}`);
+    } catch {
+      showToast(`Coordinates: ${text}`);
+    } finally {
+      ta.remove();
+    }
+  }
+}
+
+function setDistanceUnit(unit) {
+  state.distUnit = unit === 'mi' ? 'mi' : 'km';
+  saveSettings();
+  updateDistanceUi();
+  if (state.selectedPeak) selectPeak(state.selectedPeak);
+  showToast(state.distUnit === 'mi' ? 'Distance units: miles' : 'Distance units: kilometres');
+}
+
+function setShowHidden(show) {
+  state.showHidden = Boolean(show);
+  saveSettings();
+  losVisibleBtn.classList.toggle('active', !state.showHidden);
+  losHiddenBtn.classList.toggle('active', state.showHidden);
+  if (!state.showHidden && state.selectedPeak?.occluded) {
+    selectPeak(null);
+  }
+  updateLocationHud();
+  showToast(state.showHidden ? 'Showing hidden items (italic / ◇ behind ridges)' : 'Line-of-sight only (visible items)');
+}
+
+function syncSettingsControls() {
+  document.documentElement.dataset.theme = state.theme;
+  renderer.setTheme(state.theme);
+  themeBtn.textContent = state.theme === 'dark' ? '☀' : '◐';
+
+  reliefBtn.textContent = state.reliefMode === 'relative' ? 'Rel' : '1×';
+  reliefBtn.classList.toggle('active', state.reliefMode === 'relative');
+
+  losVisibleBtn.classList.toggle('active', !state.showHidden);
+  losHiddenBtn.classList.toggle('active', state.showHidden);
+
+  fovSlider.value = String(Math.round(state.fovDeg));
+  fovVal.textContent = `${Math.round(state.fovDeg)}°`;
+
+  const cal = Math.round(compass.calibrationOffsetDeg);
+  calSlider.value = String(cal);
+  calVal.textContent = `${cal >= 0 ? '+' : ''}${cal}°`;
+
+  eyeSlider.value = String(state.eyeHeightM);
+  eyeVal.textContent = `+${state.eyeHeightM}m`;
+
+  updateDistanceUi();
+}
+
+function resetAllSettings() {
+  const eyeChanged = state.eyeHeightM !== DEFAULT_SETTINGS.eyeHeightM;
+  state.distUnit = DEFAULT_SETTINGS.distUnit;
+  state.showHidden = DEFAULT_SETTINGS.showHidden;
+  state.autoRange = DEFAULT_SETTINGS.autoRange;
+  state.maxDistM = state.lastCompute ? state.lastCompute.autoMaxDistM : DEFAULT_SETTINGS.maxDistM;
+  state.fovDeg = DEFAULT_SETTINGS.fovDeg;
+  state.eyeHeightM = DEFAULT_SETTINGS.eyeHeightM;
+  state.reliefMode = DEFAULT_SETTINGS.reliefMode;
+  state.theme = DEFAULT_SETTINGS.theme;
+  compass.setCalibrationOffset(DEFAULT_SETTINGS.calibrationOffsetDeg);
+  try { localStorage.removeItem(SETTINGS_KEY); } catch { /* ignore */ }
+  syncSettingsControls();
+  updateLocationHud();
+  if (state.selectedPeak) {
+    if (state.selectedPeak.occluded && !state.showHidden) selectPeak(null);
+    else selectPeak(state.selectedPeak);
+  }
+  if (eyeChanged) recomputeHorizon();
+  showToast('Settings reset to defaults');
 }
 
 // Build native map link: Android uses geo: URI to open the system app chooser (Google Maps, OsmAnd, Organic Maps, etc.)
@@ -189,7 +369,7 @@ function selectPeak(peak) {
   }
 
   const m = peak.meta || {};
-  const distStr = formatDistance(peak.distM);
+  const distStr = formatDistance(peak.distM, state.distUnit);
   const brg = Math.round(peak.azDeg) % 360;
   const typeLabel = m.s || CATEGORY_NAMES[peak.cat ?? 0] || 'peak';
   const obsEle = state.lastCompute?.obsEle;
@@ -200,8 +380,9 @@ function selectPeak(peak) {
       : '';
   const elePart = (peak.cat ?? 0) <= 3 && peak.ele > 4 ? `${peak.ele}m${relStr} · ` : '';
 
+  const losTag = peak.occluded ? ' · behind ridge' : peak.onSkyline ? ' · skyline' : '';
   selectedName.textContent = peak.name;
-  selectedMeta.textContent = `${typeLabel} · ${elePart}${distStr} · ${String(brg).padStart(3, '0')}° ${formatCardinal(brg)}${peak.onSkyline ? ' · skyline' : ''}`;
+  selectedMeta.textContent = `${typeLabel} · ${elePart}${distStr} · ${String(brg).padStart(3, '0')}° ${formatCardinal(brg)}${losTag}`;
 
   // Extra structured facts (built year, structure height, population, operator, alt name, viewpoint)
   const facts = [];
@@ -228,13 +409,14 @@ function selectPeak(peak) {
     selectedDesc.classList.add('hidden');
   }
 
-  // GPS Coordinates -> native Android geo: app chooser / Maps link
+  // Collapse coords action menu when selecting a new feature; click coords pill to pick Maps vs Copy
+  selectedCoordsMenu.classList.add('hidden');
   if (typeof peak.lat === 'number' && typeof peak.lon === 'number') {
     applyMapsLink(selectedMapsLink, peak.lat, peak.lon, peak.name);
     selectedCoords.textContent = `${peak.lat.toFixed(4)}, ${peak.lon.toFixed(4)}`;
-    selectedMapsLink.classList.remove('hidden');
+    selectedCoordsBtn.classList.remove('hidden');
   } else {
-    selectedMapsLink.classList.add('hidden');
+    selectedCoordsBtn.classList.add('hidden');
   }
 
   // Online Wikipedia article link if available
@@ -295,8 +477,8 @@ async function recomputeHorizon() {
       showToast('Outside local Devon DEM tiles — pick a Devon viewpoint to preview');
     } else {
       const visibleInRange = getVisibleCountInRange();
-      const km = Math.round(state.maxDistM / 1000);
-      showToast(`${visibleInRange} landmarks within ${km} km (${result.elapsedMs}ms)`);
+      const rangeStr = formatDistance(state.maxDistM, state.distUnit);
+      showToast(`${visibleInRange} landmarks within ${rangeStr} (${result.elapsedMs}ms)`);
     }
   } catch (err) {
     console.error(err);
@@ -360,35 +542,69 @@ async function toggleCompass() {
   }
 }
 
-// Distance cycle button: Auto -> 5 -> 10 -> 20 -> 40 -> 95 -> Auto
+// Distance cycle button (unit-aware): Auto -> 5/10/20/40/95 km or 3/6/12/25/59 mi
 distBtn.addEventListener('click', () => {
-  const curKm = state.autoRange ? null : Math.round(state.maxDistM / 1000);
-  let idx = DIST_CYCLE_KM.indexOf(curKm);
-  idx = (idx + 1) % DIST_CYCLE_KM.length;
-  const next = DIST_CYCLE_KM[idx];
+  const isMi = state.distUnit === 'mi';
+  const cycle = isMi ? DIST_CYCLE_MI : DIST_CYCLE_KM;
+  const factor = isMi ? M_PER_MILE : 1000;
+  const suffix = isMi ? 'mi' : 'km';
+
+  const curVal = state.autoRange ? null : Math.round(state.maxDistM / factor);
+  let idx = cycle.indexOf(curVal);
+  idx = (idx + 1) % cycle.length;
+  const next = cycle[idx];
   if (next === null) {
     state.autoRange = true;
     if (state.lastCompute) state.maxDistM = state.lastCompute.autoMaxDistM;
-    showToast(`Auto range from ${state.lastCompute?.obsEle ?? 0}m height (${Math.round(state.maxDistM / 1000)} km)`);
+    showToast(`Auto range from ${state.lastCompute?.obsEle ?? 0}m height (${formatDistance(state.maxDistM, state.distUnit)})`);
   } else {
     state.autoRange = false;
-    state.maxDistM = next * 1000;
-    showToast(`Max distance: ${next} km`);
+    state.maxDistM = Math.min(95000, Math.round(next * factor));
+    showToast(`Max distance: ${next} ${suffix}`);
   }
+  saveSettings();
   updateDistanceUi();
   updateLocationHud();
 });
 
 distSlider.addEventListener('input', () => {
   state.autoRange = false;
-  state.maxDistM = Number(distSlider.value) * 1000;
+  const factor = state.distUnit === 'mi' ? M_PER_MILE : 1000;
+  state.maxDistM = Math.min(95000, Math.round(Number(distSlider.value) * factor));
+  saveSettings();
   updateDistanceUi();
   updateLocationHud();
+});
+
+unitKmBtn.addEventListener('click', () => setDistanceUnit('km'));
+unitMiBtn.addEventListener('click', () => setDistanceUnit('mi'));
+losVisibleBtn.addEventListener('click', () => setShowHidden(false));
+losHiddenBtn.addEventListener('click', () => setShowHidden(true));
+
+selectedCoordsBtn.addEventListener('click', () => {
+  selectedCoordsMenu.classList.toggle('hidden');
+});
+
+selectedCopyBtn.addEventListener('click', () => {
+  if (state.selectedPeak && typeof state.selectedPeak.lat === 'number') {
+    copyCoordsToClipboard(state.selectedPeak.lat, state.selectedPeak.lon);
+    selectedCoordsMenu.classList.add('hidden');
+  }
+});
+
+sheetCoordsBtn.addEventListener('click', () => {
+  sheetCoordsMenu.classList.toggle('hidden');
+});
+
+sheetCopyBtn.addEventListener('click', () => {
+  copyCoordsToClipboard(state.lat, state.lon);
+  sheetCoordsMenu.classList.add('hidden');
 });
 
 distAutoBtn.addEventListener('click', () => {
   state.autoRange = true;
   if (state.lastCompute) state.maxDistM = state.lastCompute.autoMaxDistM;
+  saveSettings();
   updateDistanceUi();
   updateLocationHud();
 });
@@ -465,6 +681,8 @@ canvas.addEventListener('pointerup', (e) => {
     if (!movedDuringPointer) {
       const hit = renderer.hitTest(e.clientX, e.clientY);
       selectPeak(hit);
+    } else if (state.compassActive || pinchStart) {
+      saveSettings();
     }
     dragStart = null;
     pinchStart = null;
@@ -489,6 +707,7 @@ canvas.addEventListener(
 );
 
 function openSheet() {
+  sheetCoordsMenu.classList.add('hidden');
   sheetBackdrop.classList.remove('hidden');
   updateDistanceUi();
   refreshDatastoreInfo();
@@ -512,6 +731,7 @@ reliefBtn.addEventListener('click', () => {
   state.reliefMode = state.reliefMode === 'relative' ? 'true' : 'relative';
   reliefBtn.textContent = state.reliefMode === 'relative' ? 'Rel' : '1×';
   reliefBtn.classList.toggle('active', state.reliefMode === 'relative');
+  saveSettings();
   showToast(state.reliefMode === 'relative' ? 'Relative horizon scale (≥25% height)' : 'True 1:1 optical scale');
 });
 
@@ -520,6 +740,7 @@ themeBtn.addEventListener('click', () => {
   document.documentElement.dataset.theme = state.theme;
   renderer.setTheme(state.theme);
   themeBtn.textContent = state.theme === 'dark' ? '☀' : '◐';
+  saveSettings();
 });
 
 coordGoBtn.addEventListener('click', () => {
@@ -536,19 +757,47 @@ coordGoBtn.addEventListener('click', () => {
 fovSlider.addEventListener('input', () => {
   state.fovDeg = Number(fovSlider.value);
   fovVal.textContent = `${state.fovDeg}°`;
+  saveSettings();
 });
 
 calSlider.addEventListener('input', () => {
   const v = Number(calSlider.value);
   compass.setCalibrationOffset(v);
   calVal.textContent = `${v >= 0 ? '+' : ''}${v}°`;
+  saveSettings();
 });
 
 eyeSlider.addEventListener('input', () => {
   state.eyeHeightM = Number(eyeSlider.value);
   eyeVal.textContent = `+${state.eyeHeightM}m`;
+  saveSettings();
 });
 eyeSlider.addEventListener('change', () => recomputeHorizon());
+resetSettingsBtn.addEventListener('click', resetAllSettings);
+
+// Chrome / Android native "Install app" prompt support
+let deferredInstallPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  installAppBtn.classList.remove('hidden');
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  installAppBtn.classList.add('hidden');
+  showToast('PeakMatcher installed for offline use');
+});
+
+installAppBtn.addEventListener('click', async () => {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  try {
+    await deferredInstallPrompt.userChoice;
+  } catch { /* ignore */ }
+  deferredInstallPrompt = null;
+  installAppBtn.classList.add('hidden');
+});
 
 for (const preset of DEVON_PRESETS) {
   const btn = document.createElement('button');
@@ -568,10 +817,11 @@ async function refreshDatastoreInfo() {
     const cachedMb = (sum.cachedBytes / (1024 * 1024)).toFixed(1);
     const totalMb = (sum.totalBytes / (1024 * 1024)).toFixed(1);
     const status = sum.ready ? 'Ready for 100% offline use' : 'Partially cached';
+    const persistTag = sum.persisted ? ' · Persistent storage granted' : '';
     datastoreInfo.innerHTML =
       `<strong>${m?.region || 'Offline Pack'}</strong> — ${status}<br>` +
       `${sum.cachedTiles}/${sum.totalTiles} DEM tiles (30m Copernicus) · ${m?.peaks?.count ?? 0} features (OSM + GeoNames) · ` +
-      `${cachedMb} / ${totalMb} MB in IndexedDB`;
+      `${cachedMb} / ${totalMb} MB in IndexedDB${persistTag}`;
     datastoreProgress.style.width = `${Math.round((sum.cachedTiles / Math.max(1, sum.totalTiles)) * 100)}%`;
   } catch (err) {
     datastoreInfo.textContent = 'Offline datastore unavailable: ' + err.message;
@@ -608,6 +858,8 @@ function renderLoop() {
     fovDeg: state.fovDeg,
     reliefMode: state.reliefMode,
     maxDistM: state.maxDistM,
+    distUnit: state.distUnit,
+    showHidden: state.showHidden,
   });
   requestAnimationFrame(renderLoop);
 }
@@ -621,9 +873,10 @@ if ('serviceWorker' in navigator) {
 }
 
 async function init() {
+  compass.setCalibrationOffset(initialSettings.calibrationOffsetDeg);
+  syncSettingsControls();
   latInput.value = state.lat.toFixed(5);
   lonInput.value = state.lon.toFixed(5);
-  updateDistanceUi();
   requestAnimationFrame(renderLoop);
 
   try {

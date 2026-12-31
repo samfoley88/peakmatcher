@@ -8,6 +8,7 @@
   <title>PeakMatcher</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -48,11 +49,15 @@
         <div id="selected-facts" class="selected-facts hidden"></div>
         <div id="selected-desc" class="selected-desc hidden"></div>
         <div class="selected-actions">
-          <a id="selected-maps-link" class="action-link maps" href="#" rel="noopener">
-            <span>Open in Maps</span>
+          <button id="selected-coords-btn" class="action-link maps" type="button" title="Open in Maps or copy coordinates">
             <span id="selected-coords" class="coords-mono"></span>
-          </a>
+            <span>▾</span>
+          </button>
           <a id="selected-wiki-link" class="action-link hidden" href="#" target="_blank" rel="noopener">Wikipedia ↗</a>
+        </div>
+        <div id="selected-coords-menu" class="coords-menu hidden">
+          <a id="selected-maps-link" class="coords-menu-btn primary" href="#" rel="noopener">Open in Maps ↗</a>
+          <button id="selected-copy-btn" class="coords-menu-btn" type="button">Copy Coords</button>
         </div>
       </div>
 
@@ -80,7 +85,11 @@
 
         <div class="btn-row">
           <button id="sheet-gps-btn" class="btn primary">Use My GPS Location</button>
-          <a id="sheet-maps-link" class="btn" href="#" rel="noopener" style="display:inline-flex;align-items:center;justify-content:center;text-decoration:none;flex:0 1 auto">Open in Maps ↗</a>
+          <button id="sheet-coords-btn" class="btn" type="button" style="flex:0 1 auto">Coords ▾</button>
+        </div>
+        <div id="sheet-coords-menu" class="coords-menu hidden" style="margin-top:8px">
+          <a id="sheet-maps-link" class="coords-menu-btn primary" href="#" rel="noopener">Open in Maps ↗</a>
+          <button id="sheet-copy-btn" class="coords-menu-btn" type="button">Copy Coords</button>
         </div>
 
         <div class="section-label">Devon Test Viewpoints</div>
@@ -93,7 +102,21 @@
           <button id="coord-go-btn" class="btn" style="flex:0 0 auto;min-width:64px">Go</button>
         </div>
 
-        <div class="section-label">View Distance &amp; Calibration</div>
+        <div class="section-label">View Distance, Units &amp; Calibration</div>
+        <div class="slider-row" style="margin-bottom:10px">
+          <span>Distance Units</span>
+          <div class="segmented" role="group" aria-label="Distance units">
+            <button id="unit-km-btn" class="seg-btn active" type="button">km</button>
+            <button id="unit-mi-btn" class="seg-btn" type="button">miles</button>
+          </div>
+        </div>
+        <div class="slider-row" style="margin-bottom:10px">
+          <span>Line of Sight</span>
+          <div class="segmented" role="group" aria-label="Line of sight visibility">
+            <button id="los-visible-btn" class="seg-btn active" type="button">Visible only</button>
+            <button id="los-hidden-btn" class="seg-btn" type="button">Show hidden</button>
+          </div>
+        </div>
         <label class="slider-row">
           <span>Max Distance</span>
           <input id="dist-slider" type="range" min="2" max="95" value="22" />
@@ -118,6 +141,10 @@
           <input id="eye-slider" type="range" min="2" max="100" step="2" value="2" />
           <span id="eye-val" class="mono-val">+2m</span>
         </label>
+        <div class="btn-row" style="margin-top:8px">
+          <button id="reset-settings-btn" class="btn" type="button">Reset Settings</button>
+          <button id="install-app-btn" class="btn primary hidden" type="button">Install App</button>
+        </div>
 
         <div class="section-label">Offline Datastore</div>
         <div class="datastore-box">

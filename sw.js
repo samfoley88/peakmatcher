@@ -1,10 +1,13 @@
-const CACHE_NAME = 'peakmatcher-shell-v9';
+const CACHE_NAME = 'peakmatcher-shell-v13';
 const SHELL_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './manifest.webmanifest',
   './icons/icon.svg',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/icon-maskable-512.png',
   './src/main.js',
   './src/datastore.js',
   './src/compass.js',
@@ -21,11 +24,26 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
   );
 });
+
+function fetchWithTimeout(req, ms = 3500) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Network timeout')), ms);
+    fetch(req)
+      .then((resp) => {
+        clearTimeout(timer);
+        resolve(resp);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
@@ -33,21 +51,30 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // DEM & peaks packs are cached in IndexedDB by datastore.js; network-first for manifest, cache-first for shell
+  // DEM tiles & features pack live in IndexedDB (managed by datastore.js)
   if (url.pathname.includes('/data/')) {
     return;
   }
 
-  // Network-first for small app shell so updates arrive immediately when online; instant cache fallback offline
+  // Network-first with fast 3.5s flaky-signal timeout -> guaranteed instant offline cache fallback
   event.respondWith(
-    fetch(req)
+    fetchWithTimeout(req, 3500)
       .then((resp) => {
-        if (resp && resp.status === 200) {
+        if (resp && resp.ok) {
           const clone = resp.clone();
           caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+          return resp;
         }
-        return resp;
+        return caches.match(req, { ignoreSearch: true }).then((cached) => cached || resp);
       })
-      .catch(() => caches.match(req))
+      .catch(() =>
+        caches.match(req, { ignoreSearch: true }).then((cached) => {
+          if (cached) return cached;
+          if (req.mode === 'navigate') {
+            return caches.match('./index.html');
+          }
+          return new Response('Offline', { status: 503, statusText: 'Offline' });
+        })
+      )
   );
 });

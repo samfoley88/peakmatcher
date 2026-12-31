@@ -333,11 +333,11 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
 
       // Tight angular tolerance (0.04° for bays/villages/landmarks; 0.11° for summits/headlands to absorb 30m DEM grid rounding)
       const tolRad = pCat >= 4 ? 0.0007 : 0.0019;
-      if (peakAngle < blockingAngle - tolRad) continue;
+      const occluded = peakAngle < blockingAngle - tolRad;
 
       const rayIdx = Math.round((azDeg / 360.0) * NUM_RAYS) % NUM_RAYS;
       const skyA = skylineAngle[rayIdx];
-      const onSkyline = peakAngle >= skyA - 0.0045;
+      const onSkyline = !occluded && peakAngle >= skyA - 0.0045;
       const displayAngle = (onSkyline && pCat <= 3) ? Math.max(peakAngle, skyA) : peakAngle;
 
       visiblePeaks.push({
@@ -351,6 +351,7 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
         cat: pCat,
         imp: pImp,
         onSkyline,
+        occluded,
         meta: pMeta,
       });
     }

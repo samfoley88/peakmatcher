@@ -33,6 +33,9 @@ const THEMES = {
     leaderLineSkyline: 'rgba(22, 29, 38, 0.50)',
     labelText: '#161d26',
     labelSub: '#5f6c7b',
+    hiddenLine: 'rgba(22, 29, 38, 0.22)',
+    hiddenText: '#6d7a89',
+    hiddenSub: '#8b97a6',
     labelHalo: 'rgba(247, 246, 242, 0.88)',
     accent: '#c94a2b',
   },
@@ -50,6 +53,9 @@ const THEMES = {
     leaderLineSkyline: 'rgba(238, 241, 245, 0.46)',
     labelText: '#eef1f5',
     labelSub: '#95a3b4',
+    hiddenLine: 'rgba(238, 241, 245, 0.22)',
+    hiddenText: '#8c9bae',
+    hiddenSub: '#6b7a8d',
     labelHalo: 'rgba(17, 22, 29, 0.86)',
     accent: '#ef6f4e',
   },
@@ -65,14 +71,22 @@ export function formatCardinal(deg) {
   return dirs[idx];
 }
 
-export function formatDistance(distM) {
+const M_PER_MILE = 1609.344;
+
+export function formatDistance(distM, unit = 'km') {
+  if (unit === 'mi') {
+    const miles = distM / M_PER_MILE;
+    if (miles < 0.25) return `${Math.round((distM * 1.09361) / 10) * 10}yd`;
+    if (miles < 10) return `${miles.toFixed(1)}mi`;
+    return `${Math.round(miles)}mi`;
+  }
   if (distM < 1000) return `${Math.round(distM / 10) * 10}m`;
   if (distM < 10000) return `${(distM / 1000).toFixed(1)}km`;
   return `${Math.round(distM / 1000)}km`;
 }
 
-function formatFeatureSubtitle(p) {
-  const dStr = formatDistance(p.distM);
+function formatFeatureSubtitle(p, unit = 'km') {
+  const dStr = formatDistance(p.distM, unit);
   const cat = p.cat ?? 0;
   const sub = p.meta?.s;
   if (cat === 0 || cat === 1) {
@@ -196,7 +210,7 @@ export class PanoramaRenderer {
     return best;
   }
 
-  render({ headingDeg, pitchDeg, fovDeg, reliefMode, maxDistM }) {
+  render({ headingDeg, pitchDeg, fovDeg, reliefMode, maxDistM, distUnit = 'km', showHidden = false }) {
     const ctx = this.ctx;
     const W = this.width;
     const H = this.height;
@@ -230,11 +244,14 @@ export class PanoramaRenderer {
     let pxPerDegY = pxPerDegX;
     let horizonY = H * 0.60 + pitchDeg * pxPerDegX * 0.85;
     let verticalBoost = 1.0;
+    let floorDeg = null;
+    let floorY = null;
+    let pxPerDegBelow = pxPerDegX;
 
     if (data && data.bands && reliefMode !== 'true') {
       const stats = this._getActiveHorizonStats(data, maxBandIdx);
-      const minTargetPx = H * 0.28; // >= 25% of canvas height for visible relief
-      const maxAllowedPx = H * 0.36; // Keep generous sky headroom for peak labels
+      const minTargetPx = H * 0.27; // >= 25% of canvas height for visible relief
+      const maxAllowedPx = H * 0.35; // Keep generous sky headroom for peak labels
       const naturalPx = stats.spanDeg * pxPerDegX;
 
       if (naturalPx < minTargetPx) {
@@ -246,9 +263,15 @@ export class PanoramaRenderer {
       }
       verticalBoost = pxPerDegY / pxPerDegX;
 
-      // Anchor the lowest skyline contour around 78% down the canvas so hills rise gracefully from ~78% up to ~50%
-      const baseFloorY = H * 0.78 + pitchDeg * pxPerDegX * 0.75;
-      horizonY = baseFloorY + stats.minDeg * pxPerDegY;
+      // Anchor lowest skyline contour (e.g. sea horizon) around 70% down so:
+      // - Hills rise boldly from ~70% up to ~42% (>= 25% of canvas height)
+      // - Foreground below-horizon features (breakwater, islands, nearby points) sit cleanly in 70%..84%
+      floorDeg = stats.minDeg;
+      floorY = H * 0.70 + pitchDeg * pxPerDegX * 0.75;
+      horizonY = floorY + floorDeg * pxPerDegY;
+      // Gently compress downward foreground angles below the sea/valley floor so close low features
+      // (e.g. Plymouth Breakwater or Mount Batten seen from an elevated hill) never shoot off the bottom!
+      pxPerDegBelow = Math.min(pxPerDegY, Math.max(pxPerDegX * 3.5, (H * 0.14) / 3.0));
     }
 
     // 2. Eye-level (0°) reference rule
@@ -281,7 +304,14 @@ export class PanoramaRenderer {
         return a0 + (a1 - a0) * frac;
       };
 
-      const angleToY = (rad) => horizonY - (rad * RAD_TO_DEG) * pxPerDegY;
+      const angleToY = (rad) => {
+        const deg = rad * RAD_TO_DEG;
+        if (floorDeg !== null && deg < floorDeg) {
+          // Smoothly compress angles below the sea/valley skyline floor so foreground landmarks stay in view
+          return floorY + (floorDeg - deg) * pxPerDegBelow;
+        }
+        return horizonY - deg * pxPerDegY;
+      };
 
       // Gentle smoothing helper when vertical scale is strongly exaggerated so 1m DEM steps look fluid & crisp
       const smoothPasses = verticalBoost > 6 ? 2 : verticalBoost > 2.5 ? 1 : 0;
@@ -389,9 +419,9 @@ export class PanoramaRenderer {
       ctx.lineJoin = 'round';
       ctx.stroke();
 
-      // 5. Render proximity-ranked visible features within maxDistM
+      // 5. Render proximity-ranked visible (and optional hidden/occluded) features within maxDistM
       this._renderPeakLabels(ctx, data.peaks, {
-        W, H, headingDeg, fovDeg, pxPerDegX, angleToY, theme, maxDistM: activeMaxDistM,
+        W, H, headingDeg, fovDeg, pxPerDegX, angleToY, theme, maxDistM: activeMaxDistM, distUnit, showHidden,
       });
     }
 
@@ -410,12 +440,12 @@ export class PanoramaRenderer {
     ctx.restore();
   }
 
-  _renderPeakLabels(ctx, peaks, { W, H, headingDeg, fovDeg, pxPerDegX, angleToY, theme, maxDistM }) {
+  _renderPeakLabels(ctx, peaks, { W, H, headingDeg, fovDeg, pxPerDegX, angleToY, theme, maxDistM, distUnit = 'km', showHidden = false }) {
     if (!peaks || peaks.length === 0) return;
 
     const halfFov = fovDeg * 0.52;
     const minTopY = 96;
-    const maxBottomY = H - 108;
+    const maxBottomY = H - 74;
     const placedBoxes = [];
     const drawItems = [];
     const maxLabels = W < 440 ? 13 : 18;
@@ -425,13 +455,16 @@ export class PanoramaRenderer {
     const candidates = [];
     for (let i = 0; i < peaks.length; i++) {
       const p = peaks[i];
+      if (p.occluded && !showHidden) continue;
       if (p.distM > maxDistM) continue;
       const dAz = wrapDeltaDeg(p.azDeg, headingDeg);
       if (Math.abs(dAz) > halfFov) continue;
 
       const dotX = W * 0.5 + dAz * pxPerDegX;
-      const dotY = angleToY(p.angleRad);
-      if (dotY < minTopY + 24 || dotY > maxBottomY) continue;
+      const rawDotY = angleToY(p.angleRad);
+      if (rawDotY < minTopY + 24) continue;
+      // Soft-clamp steep foreground features just above the bottom HUD rather than silently dropping them
+      const dotY = Math.min(maxBottomY, rawDotY);
 
       const distKm = p.distM / 1000.0;
       const isSelected = p.name === this.selectedPeakName;
@@ -440,11 +473,12 @@ export class PanoramaRenderer {
       // Strong proximity boost so nearby headlands, islands & hills shine when looking across coastal views
       const proxBoost = 320.0 / (1.0 + distKm / rangeScaleKm);
       const skylineBoost = p.onSkyline ? 175.0 : 0.0;
-      // Gently prioritize landforms & landmarks over bays/villages when space is tight
+      // Gently prioritize visible landforms over hidden/occluded ones so visible peaks always win first
+      const hiddenPenalty = p.occluded ? -125.0 : 0.0;
       const catBias = cat <= 3 ? 65 : cat === 4 ? 45 : cat === 6 ? -15 : -35;
       const dynamicScore = isSelected
         ? 1e9
-        : (p.imp || 0) * 0.72 + proxBoost + skylineBoost + catBias;
+        : (p.imp || 0) * 0.72 + proxBoost + skylineBoost + catBias + hiddenPenalty;
 
       candidates.push({ peak: p, dotX, dotY, isSelected, dynamicScore });
     }
@@ -475,7 +509,7 @@ export class PanoramaRenderer {
     for (let i = 0; i < candidates.length; i++) {
       const { peak: p, dotX, dotY, isSelected } = candidates[i];
       if (!isSelected && drawItems.some((it) => isDuplicateSpot(p, it.peak))) continue;
-      const subText = formatFeatureSubtitle(p);
+      const subText = formatFeatureSubtitle(p, distUnit);
 
       if (placedBoxes.length < maxLabels || isSelected) {
         ctx.font = isSelected
@@ -522,8 +556,8 @@ export class PanoramaRenderer {
         }
       }
 
-      // Subtle tappable dot for overflow top features
-      if (i < 40 && (p.onSkyline || (p.cat ?? 0) <= 3)) {
+      // Subtle tappable dot for overflow top visible features
+      if (i < 40 && !p.occluded && (p.onSkyline || (p.cat ?? 0) <= 3)) {
         ctx.fillStyle = theme.leaderLine;
         ctx.beginPath();
         ctx.arc(dotX, dotY, 1.5, 0, Math.PI * 2);
@@ -543,21 +577,41 @@ export class PanoramaRenderer {
     // Pass 2: Draw vertical leader lines & markers UNDERNEATH text
     for (let i = 0; i < drawItems.length; i++) {
       const it = drawItems[i];
+      const isHidden = !!it.peak.occluded;
       const isSecondary = (it.peak.cat ?? 0) >= 4;
 
       ctx.strokeStyle = it.isSelected
         ? theme.accent
-        : (it.peak.onSkyline ? theme.leaderLineSkyline : theme.leaderLine);
+        : isHidden
+          ? theme.hiddenLine
+          : (it.peak.onSkyline ? theme.leaderLineSkyline : theme.leaderLine);
       ctx.lineWidth = it.isSelected ? 1.5 : 1;
-      if (isSecondary && !it.isSelected) ctx.setLineDash([2, 3]);
+      if (isHidden && !it.isSelected) ctx.setLineDash([1.5, 4]);
+      else if (isSecondary && !it.isSelected) ctx.setLineDash([2, 3]);
       ctx.beginPath();
       ctx.moveTo(Math.round(it.dotX) + 0.5, it.dotY - 4);
       ctx.lineTo(Math.round(it.dotX) + 0.5, it.boxY + it.boxH + 2);
       ctx.stroke();
-      if (isSecondary && !it.isSelected) ctx.setLineDash([]);
+      if ((isHidden || isSecondary) && !it.isSelected) ctx.setLineDash([]);
 
-      // Solid dot for landforms (peaks, hills, headlands, islands); crisp open ring for landmarks/bays/villages
-      if (isSecondary && !it.isSelected) {
+      // Distinct minimalist markers:
+      // - Hidden/occluded: hollow diamond ◇
+      // - Visible secondary (landmark/bay/village): open ring ○
+      // - Visible landform (peak/hill/headland/island): solid dot ●
+      if (isHidden && !it.isSelected) {
+        const r = 3.2;
+        ctx.fillStyle = theme.sky;
+        ctx.strokeStyle = theme.hiddenText;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.moveTo(it.dotX, it.dotY - r);
+        ctx.lineTo(it.dotX + r, it.dotY);
+        ctx.lineTo(it.dotX, it.dotY + r);
+        ctx.lineTo(it.dotX - r, it.dotY);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else if (isSecondary && !it.isSelected) {
         ctx.fillStyle = theme.sky;
         ctx.strokeStyle = theme.skylineStroke;
         ctx.lineWidth = 1.25;
@@ -578,17 +632,20 @@ export class PanoramaRenderer {
     ctx.textBaseline = 'top';
     for (let i = 0; i < drawItems.length; i++) {
       const it = drawItems[i];
+      const isHidden = !!it.peak.occluded;
       ctx.fillStyle = theme.labelHalo;
       ctx.fillRect(it.boxX - 2, it.boxY - 1, it.boxW + 4, it.boxH + 2);
 
-      ctx.fillStyle = it.isSelected ? theme.accent : theme.labelText;
+      ctx.fillStyle = it.isSelected ? theme.accent : isHidden ? theme.hiddenText : theme.labelText;
       ctx.font = it.isSelected
-        ? '700 12.5px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif'
-        : '600 11.5px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif';
+        ? `${isHidden ? 'italic ' : ''}700 12.5px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif`
+        : isHidden
+          ? 'italic 500 11px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif'
+          : '600 11.5px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif';
       ctx.fillText(it.peak.name, it.boxX + it.boxW * 0.5, it.boxY + 1);
 
-      ctx.fillStyle = theme.labelSub;
-      ctx.font = '500 10px ui-monospace, "SF Mono", Consolas, monospace';
+      ctx.fillStyle = isHidden ? theme.hiddenSub : theme.labelSub;
+      ctx.font = `${isHidden ? 'italic ' : ''}500 9.8px ui-monospace, "SF Mono", Consolas, monospace`;
       ctx.fillText(it.subText, it.boxX + it.boxW * 0.5, it.boxY + 15);
     }
   }
