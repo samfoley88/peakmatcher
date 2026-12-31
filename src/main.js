@@ -1,19 +1,58 @@
 import { OfflineDatastore } from './datastore.js';
 import { CompassController } from './compass.js';
-import { PanoramaRenderer, formatCardinal, formatDistance, CATEGORY_NAMES } from './renderer.js';
+import { PanoramaRenderer, formatCardinal, formatDistance, CATEGORY_NAMES, featurePinId } from './renderer.js';
+import { getCelestialPositions } from './celestial.js';
 import { DEVON_PRESETS } from './presets.js';
 
 const M_PER_MILE = 1609.344;
 const DIST_CYCLE_KM = [null, 5, 10, 20, 40, 95]; // null = Auto from observer height
 const DIST_CYCLE_MI = [null, 3, 6, 12, 25, 59];
+// Configurable Min Distance slider stops (meters): allows showing items right next to you (0m = ~25m+) or filtering foreground out
+const MIN_DIST_STEPS_M = [0, 50, 100, 250, 500, 1000, 2000, 5000, 10000];
 
-const SETTINGS_KEY = 'peakmatcher-settings-v1';
+const SETTINGS_KEY = 'peakmatcher-settings-v2';
+const LEGACY_SETTINGS_KEY = 'peakmatcher-settings-v1';
+const PINS_KEY = 'peakmatcher-pins-v1';
+
+function loadPins() {
+  const map = new Map();
+  try {
+    const raw = localStorage.getItem(PINS_KEY);
+    if (!raw) return map;
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (item && item.id && item.name) {
+          map.set(item.id, {
+            id: item.id,
+            name: item.name,
+            lat: item.lat,
+            lon: item.lon,
+            ele: item.ele || 0,
+            cat: item.cat ?? 0,
+            alwaysShowName: item.alwaysShowName !== false,
+          });
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  return map;
+}
+
+const pinnedMap = loadPins();
+
+function savePins() {
+  try {
+    localStorage.setItem(PINS_KEY, JSON.stringify([...pinnedMap.values()]));
+  } catch { /* ignore */ }
+}
 const DEFAULT_SETTINGS = {
   distUnit: 'km',
   showHidden: false,
   autoRange: true,
+  minDistM: 0,
   maxDistM: 22000,
-  fovDeg: 62,
+  fovDeg: 48, // Portrait smartphone camera horizontal FOV (~45–50°)
   calibrationOffsetDeg: 0,
   eyeHeightM: 2,
   reliefMode: 'relative', // 'relative' (auto >=25% canvas height) | 'true' (1:1 optical)
@@ -22,15 +61,27 @@ const DEFAULT_SETTINGS = {
 
 function loadSettings() {
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
+    let raw = localStorage.getItem(SETTINGS_KEY);
+    let migratedFromV1 = false;
+    if (!raw) {
+      raw = localStorage.getItem(LEGACY_SETTINGS_KEY);
+      migratedFromV1 = Boolean(raw);
+    }
     if (!raw) return { ...DEFAULT_SETTINGS };
     const parsed = JSON.parse(raw);
+    // When migrating from v1, adopt new 48° camera default if user hadn't customized away from old 62° default
+    const rawFov = typeof parsed.fovDeg === 'number' ? parsed.fovDeg : DEFAULT_SETTINGS.fovDeg;
+    const fovDeg = migratedFromV1 && rawFov === 62
+      ? DEFAULT_SETTINGS.fovDeg
+      : Math.max(28, Math.min(110, rawFov));
+
     return {
       distUnit: parsed.distUnit === 'mi' ? 'mi' : 'km',
       showHidden: Boolean(parsed.showHidden),
       autoRange: typeof parsed.autoRange === 'boolean' ? parsed.autoRange : true,
+      minDistM: typeof parsed.minDistM === 'number' ? Math.max(0, Math.min(10000, parsed.minDistM)) : 0,
       maxDistM: typeof parsed.maxDistM === 'number' ? Math.max(1000, Math.min(95000, parsed.maxDistM)) : 22000,
-      fovDeg: typeof parsed.fovDeg === 'number' ? Math.max(28, Math.min(110, parsed.fovDeg)) : 62,
+      fovDeg,
       calibrationOffsetDeg:
         typeof parsed.calibrationOffsetDeg === 'number'
           ? Math.max(-90, Math.min(90, parsed.calibrationOffsetDeg))
@@ -50,6 +101,7 @@ function saveSettings() {
       distUnit: state.distUnit,
       showHidden: state.showHidden,
       autoRange: state.autoRange,
+      minDistM: state.minDistM,
       maxDistM: state.maxDistM,
       fovDeg: Math.round(state.fovDeg),
       calibrationOffsetDeg: Math.round(compass.calibrationOffsetDeg),
@@ -78,6 +130,7 @@ const state = {
   distUnit: initialSettings.distUnit,
   showHidden: initialSettings.showHidden,
   autoRange: initialSettings.autoRange,
+  minDistM: initialSettings.minDistM,
   maxDistM: initialSettings.maxDistM,
   compassActive: false,
   theme: initialSettings.theme,
@@ -92,6 +145,7 @@ const compassBtn = document.getElementById('compass-btn');
 const compassDot = document.getElementById('compass-dot');
 const distBtn = document.getElementById('dist-btn');
 const gpsBtn = document.getElementById('gps-btn');
+const searchBtn = document.getElementById('search-btn');
 const reliefBtn = document.getElementById('relief-btn');
 const themeBtn = document.getElementById('theme-btn');
 const locSummary = document.getElementById('location-summary');
@@ -103,6 +157,8 @@ const selectedName = document.getElementById('selected-name');
 const selectedMeta = document.getElementById('selected-meta');
 const selectedFacts = document.getElementById('selected-facts');
 const selectedDesc = document.getElementById('selected-desc');
+const selectedPinBtn = document.getElementById('selected-pin-btn');
+const selectedPinLabelBtn = document.getElementById('selected-pin-label-btn');
 const selectedCoordsBtn = document.getElementById('selected-coords-btn');
 const selectedCoordsMenu = document.getElementById('selected-coords-menu');
 const selectedMapsLink = document.getElementById('selected-maps-link');
@@ -110,6 +166,14 @@ const selectedCopyBtn = document.getElementById('selected-copy-btn');
 const selectedCoords = document.getElementById('selected-coords');
 const selectedWikiLink = document.getElementById('selected-wiki-link');
 const selectedClose = document.getElementById('selected-close');
+
+// Search & Favourites sheet controls
+const searchBackdrop = document.getElementById('search-backdrop');
+const searchClose = document.getElementById('search-close');
+const searchInput = document.getElementById('search-input');
+const searchClear = document.getElementById('search-clear');
+const searchStatus = document.getElementById('search-status');
+const searchList = document.getElementById('search-list');
 
 // Sheet controls
 const sheetBackdrop = document.getElementById('sheet-backdrop');
@@ -127,6 +191,8 @@ const losHiddenBtn = document.getElementById('los-hidden-btn');
 const latInput = document.getElementById('lat-input');
 const lonInput = document.getElementById('lon-input');
 const coordGoBtn = document.getElementById('coord-go-btn');
+const minDistSlider = document.getElementById('min-dist-slider');
+const minDistVal = document.getElementById('min-dist-val');
 const distSlider = document.getElementById('dist-slider');
 const distVal = document.getElementById('dist-val');
 const distAutoBtn = document.getElementById('dist-auto-btn');
@@ -199,9 +265,22 @@ function getVisibleCountInRange() {
   for (let i = 0; i < arr.length; i++) {
     const p = arr[i];
     if (p.occluded && !state.showHidden) continue;
-    if (p.distM <= state.maxDistM) n++;
+    if (p.distM >= state.minDistM && p.distM <= state.maxDistM) n++;
   }
   return n;
+}
+
+function nearestMinStepIndex(meters) {
+  let bestIdx = 0;
+  let bestDiff = Infinity;
+  for (let i = 0; i < MIN_DIST_STEPS_M.length; i++) {
+    const d = Math.abs(MIN_DIST_STEPS_M[i] - meters);
+    if (d < bestDiff) {
+      bestDiff = d;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
 }
 
 function updateDistanceUi() {
@@ -221,6 +300,11 @@ function updateDistanceUi() {
   distAutoBtn.classList.toggle('active', state.autoRange);
   unitKmBtn.classList.toggle('active', !isMi);
   unitMiBtn.classList.toggle('active', isMi);
+
+  minDistSlider.value = String(nearestMinStepIndex(state.minDistM));
+  minDistVal.textContent = state.minDistM === 0
+    ? (isMi ? '0yd' : '0m')
+    : formatDistance(state.minDistM, state.distUnit);
 
   if (state.lastCompute) {
     const autoVal = (state.lastCompute.autoMaxDistM / unitFactor).toFixed(1);
@@ -305,13 +389,17 @@ function resetAllSettings() {
   state.distUnit = DEFAULT_SETTINGS.distUnit;
   state.showHidden = DEFAULT_SETTINGS.showHidden;
   state.autoRange = DEFAULT_SETTINGS.autoRange;
+  state.minDistM = DEFAULT_SETTINGS.minDistM;
   state.maxDistM = state.lastCompute ? state.lastCompute.autoMaxDistM : DEFAULT_SETTINGS.maxDistM;
   state.fovDeg = DEFAULT_SETTINGS.fovDeg;
   state.eyeHeightM = DEFAULT_SETTINGS.eyeHeightM;
   state.reliefMode = DEFAULT_SETTINGS.reliefMode;
   state.theme = DEFAULT_SETTINGS.theme;
   compass.setCalibrationOffset(DEFAULT_SETTINGS.calibrationOffsetDeg);
-  try { localStorage.removeItem(SETTINGS_KEY); } catch { /* ignore */ }
+  try {
+    localStorage.removeItem(SETTINGS_KEY);
+    localStorage.removeItem(LEGACY_SETTINGS_KEY);
+  } catch { /* ignore */ }
   syncSettingsControls();
   updateLocationHud();
   if (state.selectedPeak) {
@@ -360,13 +448,67 @@ function updateLocationHud() {
   applyMapsLink(sheetMapsLink, state.lat, state.lon, state.locationName);
 }
 
+function updateSelectedPinControls(peak) {
+  if (!peak) return;
+  const id = featurePinId(peak);
+  const pin = pinnedMap.get(id);
+  if (pin) {
+    selectedPinBtn.textContent = '★ Pinned';
+    selectedPinBtn.classList.add('pinned');
+    selectedPinLabelBtn.textContent = pin.alwaysShowName ? 'Name: Always' : 'Name: Dot only';
+    selectedPinLabelBtn.classList.toggle('pinned', pin.alwaysShowName);
+    selectedPinLabelBtn.classList.remove('hidden');
+  } else {
+    selectedPinBtn.textContent = '☆ Pin';
+    selectedPinBtn.classList.remove('pinned');
+    selectedPinLabelBtn.classList.add('hidden');
+  }
+}
+
+function togglePinFeature(peak, defaultAlwaysShow = true) {
+  if (!peak) return;
+  const id = featurePinId(peak);
+  if (pinnedMap.has(id)) {
+    pinnedMap.delete(id);
+    showToast(`Unpinned ${peak.name}`);
+  } else {
+    pinnedMap.set(id, {
+      id,
+      name: peak.name,
+      lat: peak.lat,
+      lon: peak.lon,
+      ele: peak.ele || 0,
+      cat: peak.cat ?? 0,
+      alwaysShowName: defaultAlwaysShow,
+    });
+    showToast(`Pinned ★ ${peak.name}`);
+  }
+  savePins();
+  if (state.selectedPeak && featurePinId(state.selectedPeak) === id) {
+    updateSelectedPinControls(state.selectedPeak);
+  }
+}
+
+function togglePinAlwaysLabel(id) {
+  const pin = pinnedMap.get(id);
+  if (!pin) return;
+  pin.alwaysShowName = !pin.alwaysShowName;
+  savePins();
+  if (state.selectedPeak && featurePinId(state.selectedPeak) === id) {
+    updateSelectedPinControls(state.selectedPeak);
+  }
+  showToast(pin.alwaysShowName ? `${pin.name}: always showing name` : `${pin.name}: highlighted dot only`);
+}
+
 function selectPeak(peak) {
   state.selectedPeak = peak;
-  renderer.setSelectedPeak(peak ? peak.name : null);
+  renderer.setSelectedPeak(peak || null);
   if (!peak) {
     selectedCard.classList.add('hidden');
     return;
   }
+
+  updateSelectedPinControls(peak);
 
   const m = peak.meta || {};
   const distStr = formatDistance(peak.distM, state.distUnit);
@@ -547,8 +689,16 @@ function requestGpsLocation() {
       if (!gotFix || (acc > 0 && acc < bestAcc * 0.7) || movedM > 25) {
         gotFix = true;
         if (acc > 0) bestAcc = Math.min(bestAcc, acc);
-        setLocation(latitude, longitude, `My GPS (±${acc}m)`, 'gps');
+        const isApprox = acc >= 300;
+        const label = isApprox ? `Approx GPS (±${acc}m)` : `My GPS (±${acc}m)`;
+        setLocation(latitude, longitude, label, 'gps');
         closeSheet();
+        if (isApprox) {
+          showToast(
+            `Approximate GPS (±${acc}m) — enable "Use precise location" in Android Settings → Apps → Chrome → Permissions → Location`,
+            true
+          );
+        }
       }
 
       // Stop watching once we have a tight satellite lock to conserve battery
@@ -628,10 +778,22 @@ distBtn.addEventListener('click', () => {
   updateLocationHud();
 });
 
+minDistSlider.addEventListener('input', () => {
+  const idx = Math.max(0, Math.min(MIN_DIST_STEPS_M.length - 1, Number(minDistSlider.value)));
+  state.minDistM = MIN_DIST_STEPS_M[idx];
+  if (state.maxDistM <= state.minDistM + 500) {
+    state.autoRange = false;
+    state.maxDistM = Math.min(95000, state.minDistM + 2000);
+  }
+  saveSettings();
+  updateDistanceUi();
+  updateLocationHud();
+});
+
 distSlider.addEventListener('input', () => {
   state.autoRange = false;
   const factor = state.distUnit === 'mi' ? M_PER_MILE : 1000;
-  state.maxDistM = Math.min(95000, Math.round(Number(distSlider.value) * factor));
+  state.maxDistM = Math.max(state.minDistM + 500, Math.min(95000, Math.round(Number(distSlider.value) * factor)));
   saveSettings();
   updateDistanceUi();
   updateLocationHud();
@@ -641,6 +803,14 @@ unitKmBtn.addEventListener('click', () => setDistanceUnit('km'));
 unitMiBtn.addEventListener('click', () => setDistanceUnit('mi'));
 losVisibleBtn.addEventListener('click', () => setShowHidden(false));
 losHiddenBtn.addEventListener('click', () => setShowHidden(true));
+
+selectedPinBtn.addEventListener('click', () => {
+  if (state.selectedPeak) togglePinFeature(state.selectedPeak, true);
+});
+
+selectedPinLabelBtn.addEventListener('click', () => {
+  if (state.selectedPeak) togglePinAlwaysLabel(featurePinId(state.selectedPeak));
+});
 
 selectedCoordsBtn.addEventListener('click', () => {
   selectedCoordsMenu.classList.toggle('hidden');
@@ -766,6 +936,169 @@ canvas.addEventListener(
   },
   { passive: false }
 );
+
+function openSearchSheet() {
+  searchBackdrop.classList.remove('hidden');
+  renderSearchList();
+  setTimeout(() => searchInput.focus(), 60);
+}
+
+function closeSearchSheet() {
+  searchBackdrop.classList.add('hidden');
+}
+
+function jumpToFeature(peak) {
+  closeSearchSheet();
+  if (!state.compassActive) {
+    state.headingDeg = peak.azDeg;
+    state.pitchDeg = 0;
+  } else {
+    const brg = Math.round(peak.azDeg) % 360;
+    showToast(`${peak.name} is at ${String(brg).padStart(3, '0')}° ${formatCardinal(brg)}`);
+  }
+  selectPeak(peak);
+}
+
+function renderSearchList() {
+  const q = searchInput.value.trim().toLowerCase();
+  searchClear.classList.toggle('hidden', q.length === 0);
+  searchList.innerHTML = '';
+
+  const allPeaks = state.lastCompute?.peaks || [];
+  const peakById = new Map();
+  for (let i = 0; i < allPeaks.length; i++) {
+    peakById.set(featurePinId(allPeaks[i]), allPeaks[i]);
+  }
+
+  let items = [];
+  if (!q) {
+    searchStatus.textContent = `Pinned Favourites (${pinnedMap.size})`;
+    for (const pin of pinnedMap.values()) {
+      const live = peakById.get(pin.id);
+      items.push({ pin, live });
+    }
+    items.sort((a, b) => (a.live?.distM ?? 1e9) - (b.live?.distM ?? 1e9));
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'search-empty';
+      empty.textContent =
+        'No favourites pinned yet. Type above to search nearby peaks, tors, headlands, islands, forts, or villages — or tap any dot on the horizon and tap ☆ Pin.';
+      searchList.appendChild(empty);
+      return;
+    }
+  } else {
+    const matches = [];
+    for (let i = 0; i < allPeaks.length; i++) {
+      const p = allPeaks[i];
+      const m = p.meta || {};
+      const typeStr = m.s || CATEGORY_NAMES[p.cat ?? 0] || '';
+      const altStr = m.a || '';
+      if (
+        p.name.toLowerCase().includes(q) ||
+        typeStr.toLowerCase().includes(q) ||
+        altStr.toLowerCase().includes(q)
+      ) {
+        matches.push(p);
+      }
+    }
+    matches.sort((a, b) => {
+      const aPin = pinnedMap.has(featurePinId(a)) ? 1 : 0;
+      const bPin = pinnedMap.has(featurePinId(b)) ? 1 : 0;
+      if (aPin !== bPin) return bPin - aPin;
+      const aVis = !a.occluded && a.distM <= state.maxDistM ? 1 : 0;
+      const bVis = !b.occluded && b.distM <= state.maxDistM ? 1 : 0;
+      if (aVis !== bVis) return bVis - aVis;
+      return a.distM - b.distM;
+    });
+    const shown = matches.slice(0, 40);
+    searchStatus.textContent =
+      matches.length > 40
+        ? `Showing 40 of ${matches.length} matches (within 95 km)`
+        : `${matches.length} match${matches.length === 1 ? '' : 'es'} within 95 km`;
+    items = shown.map((live) => ({ pin: pinnedMap.get(featurePinId(live)) || null, live }));
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'search-empty';
+      empty.textContent = `No features matching "${searchInput.value.trim()}" within 95 km of this viewpoint.`;
+      searchList.appendChild(empty);
+      return;
+    }
+  }
+
+  for (const entry of items) {
+    const { pin, live } = entry;
+    const target = live || pin;
+    const id = pin ? pin.id : featurePinId(live);
+    const isPinned = Boolean(pin);
+
+    const row = document.createElement('div');
+    row.className = `search-row${isPinned ? ' is-pinned' : ''}`;
+
+    const mainBtn = document.createElement('button');
+    mainBtn.type = 'button';
+    mainBtn.className = 'search-row-main';
+
+    const title = document.createElement('div');
+    title.className = 'search-row-title';
+    title.textContent = isPinned ? `★ ${target.name}` : target.name;
+    mainBtn.appendChild(title);
+
+    const meta = document.createElement('div');
+    meta.className = 'search-row-meta';
+    if (live) {
+      const typeLabel = live.meta?.s || CATEGORY_NAMES[live.cat ?? 0] || 'peak';
+      const brg = Math.round(live.azDeg) % 360;
+      const distStr = formatDistance(live.distM, state.distUnit);
+      const elePart = (live.cat ?? 0) <= 3 && live.ele > 4 ? `${live.ele}m · ` : '';
+      const tag = live.occluded ? ' · behind ridge' : live.distM > state.maxDistM ? ' · beyond range' : '';
+      meta.textContent = `${typeLabel} · ${elePart}${distStr} · ${String(brg).padStart(3, '0')}° ${formatCardinal(brg)}${tag}`;
+      mainBtn.addEventListener('click', () => jumpToFeature(live));
+    } else {
+      meta.textContent = `${target.lat?.toFixed(4)}, ${target.lon?.toFixed(4)} · >95 km from current spot`;
+      mainBtn.addEventListener('click', () => showToast(`${target.name} is outside 95 km of current viewpoint`));
+    }
+    mainBtn.appendChild(meta);
+    row.appendChild(mainBtn);
+
+    if (isPinned) {
+      const lblBtn = document.createElement('button');
+      lblBtn.type = 'button';
+      lblBtn.className = `row-chip${pin.alwaysShowName ? ' on' : ''}`;
+      lblBtn.title = 'Toggle always showing name on horizon';
+      lblBtn.textContent = pin.alwaysShowName ? 'Name On' : 'Dot Only';
+      lblBtn.addEventListener('click', () => {
+        togglePinAlwaysLabel(id);
+        renderSearchList();
+      });
+      row.appendChild(lblBtn);
+    }
+
+    const starBtn = document.createElement('button');
+    starBtn.type = 'button';
+    starBtn.className = `row-star${isPinned ? ' pinned' : ''}`;
+    starBtn.title = isPinned ? 'Remove favourite' : 'Pin favourite';
+    starBtn.textContent = isPinned ? '★' : '☆';
+    starBtn.addEventListener('click', () => {
+      togglePinFeature(live || pin, true);
+      renderSearchList();
+    });
+    row.appendChild(starBtn);
+
+    searchList.appendChild(row);
+  }
+}
+
+searchBtn.addEventListener('click', openSearchSheet);
+searchClose.addEventListener('click', closeSearchSheet);
+searchBackdrop.addEventListener('click', (e) => {
+  if (e.target === searchBackdrop) closeSearchSheet();
+});
+searchInput.addEventListener('input', renderSearchList);
+searchClear.addEventListener('click', () => {
+  searchInput.value = '';
+  renderSearchList();
+  searchInput.focus();
+});
 
 function openSheet() {
   sheetCoordsMenu.classList.add('hidden');
@@ -911,6 +1244,26 @@ syncBtn.addEventListener('click', async () => {
   }
 });
 
+let lastCelestialUpdate = 0;
+let cachedCelestial = null;
+
+function getLiveCelestial() {
+  const now = Date.now();
+  // Recompute every 15 seconds (or immediately when location changes)
+  if (
+    !cachedCelestial ||
+    now - lastCelestialUpdate > 15000 ||
+    cachedCelestial._lat !== state.lat ||
+    cachedCelestial._lon !== state.lon
+  ) {
+    cachedCelestial = getCelestialPositions(new Date(now), state.lat, state.lon);
+    cachedCelestial._lat = state.lat;
+    cachedCelestial._lon = state.lon;
+    lastCelestialUpdate = now;
+  }
+  return cachedCelestial;
+}
+
 function renderLoop() {
   updateHudReadouts();
   renderer.render({
@@ -918,9 +1271,12 @@ function renderLoop() {
     pitchDeg: state.pitchDeg,
     fovDeg: state.fovDeg,
     reliefMode: state.reliefMode,
+    minDistM: state.minDistM,
     maxDistM: state.maxDistM,
     distUnit: state.distUnit,
     showHidden: state.showHidden,
+    pinnedMap,
+    celestial: getLiveCelestial(),
   });
   requestAnimationFrame(renderLoop);
 }

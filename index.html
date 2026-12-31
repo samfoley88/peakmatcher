@@ -29,6 +29,7 @@
       </div>
 
       <div class="hud-group">
+        <button id="search-btn" class="pill icon-only" title="Search peaks & manage favourites" aria-label="Search peaks and favourites">⌕</button>
         <button id="relief-btn" class="pill active" title="Toggle relative auto-scaled horizon vs true 1:1 scale">Rel</button>
         <button id="theme-btn" class="pill icon-only" title="Toggle daylight / night theme">◐</button>
       </div>
@@ -49,6 +50,8 @@
         <div id="selected-facts" class="selected-facts hidden"></div>
         <div id="selected-desc" class="selected-desc hidden"></div>
         <div class="selected-actions">
+          <button id="selected-pin-btn" class="action-link" type="button" title="Pin / favourite this feature">☆ Pin</button>
+          <button id="selected-pin-label-btn" class="action-link hidden" type="button" title="Always display this pinned feature's name">Name: Always</button>
           <button id="selected-coords-btn" class="action-link maps" type="button" title="Open in Maps or copy coordinates">
             <span id="selected-coords" class="coords-mono"></span>
             <span>▾</span>
@@ -73,6 +76,25 @@
         </div>
       </div>
     </footer>
+
+    <!-- Search & Pinned Favourites Sheet -->
+    <div id="search-backdrop" class="sheet-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="sheet">
+        <div class="sheet-handle"></div>
+        <div class="sheet-header">
+          <h2 class="sheet-title">Find &amp; Favourites</h2>
+          <button id="search-close" class="pill icon-only" aria-label="Close">×</button>
+        </div>
+
+        <div class="search-input-wrap">
+          <input id="search-input" type="search" placeholder="Search peaks, tors, headlands, forts…" autocomplete="off" aria-label="Search features" />
+          <button id="search-clear" class="search-clear hidden" type="button" aria-label="Clear search">×</button>
+        </div>
+
+        <div id="search-status" class="section-label">Pinned Favourites</div>
+        <div id="search-list" class="search-list"></div>
+      </div>
+    </div>
 
     <!-- Location, View Controls & Offline Datastore Sheet -->
     <div id="sheet-backdrop" class="sheet-backdrop hidden" role="dialog" aria-modal="true">
@@ -118,6 +140,11 @@
           </div>
         </div>
         <label class="slider-row">
+          <span>Min Distance</span>
+          <input id="min-dist-slider" type="range" min="0" max="8" step="1" value="0" />
+          <span id="min-dist-val" class="mono-val" style="min-width:74px">0m</span>
+        </label>
+        <label class="slider-row">
           <span>Max Distance</span>
           <input id="dist-slider" type="range" min="2" max="95" value="22" />
           <span id="dist-val" class="mono-val" style="min-width:74px">Auto</span>
@@ -128,8 +155,8 @@
         </div>
         <label class="slider-row">
           <span>Field of View</span>
-          <input id="fov-slider" type="range" min="28" max="110" value="62" />
-          <span id="fov-val" class="mono-val">62°</span>
+          <input id="fov-slider" type="range" min="28" max="110" value="48" />
+          <span id="fov-val" class="mono-val">48°</span>
         </label>
         <label class="slider-row">
           <span>Compass Offset</span>

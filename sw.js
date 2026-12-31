@@ -1,4 +1,4 @@
-const CACHE_NAME = 'peakmatcher-shell-v14';
+const CACHE_NAME = 'peakmatcher-shell-v18';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -12,6 +12,7 @@ const SHELL_ASSETS = [
   './src/datastore.js',
   './src/compass.js',
   './src/renderer.js',
+  './src/celestial.js',
   './src/horizon-worker.js',
   './src/presets.js',
 ];

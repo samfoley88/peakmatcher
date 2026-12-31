@@ -8,26 +8,27 @@ const REFRACTION_K = 0.13;
 const R_EFF = R_EARTH / (1.0 - REFRACTION_K); // ~7,322,989 m
 
 const NUM_RAYS = 1440; // 0.25° angular resolution across full 360°
-// 8 fine depth bands so close headlands, islands & hills separate cleanly from distant moorland
-const BAND_LIMITS_M = [600, 1500, 3000, 6000, 12000, 25000, 50000, 95000];
+// 9 fine depth bands (from 25m ultra-close features out to 95 km horizons)
+const BAND_LIMITS_M = [300, 800, 1800, 3500, 7000, 14000, 28000, 55000, 95000];
 const NUM_BANDS = BAND_LIMITS_M.length;
 const MAX_RANGE_M = BAND_LIMITS_M[NUM_BANDS - 1];
 
-// Precompute adaptive radial stepping schedule (25m steps near observer -> 420m at long range)
+// Precompute adaptive radial stepping schedule (20m steps near observer -> 450m at long range)
 const STEP_DISTS = [];
 const STEP_BAND = [];
 {
-  let d = 45;
+  let d = 25;
   let b = 0;
   while (d <= MAX_RANGE_M) {
     while (b < NUM_BANDS - 1 && d > BAND_LIMITS_M[b]) b++;
     STEP_DISTS.push(d);
     STEP_BAND.push(b);
-    if (d < 1500) d += 25;
-    else if (d < 4000) d += 50;
-    else if (d < 12000) d += 100;
-    else if (d < 35000) d += 220;
-    else d += 420;
+    if (d < 800) d += 20;
+    else if (d < 2500) d += 35;
+    else if (d < 6000) d += 75;
+    else if (d < 16000) d += 140;
+    else if (d < 40000) d += 260;
+    else d += 450;
   }
 }
 const NUM_STEPS = STEP_DISTS.length;
@@ -202,16 +203,18 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
   const cosLat0 = Math.cos(lat0);
 
   const bands = [];
+  const bandDists = [];
   for (let b = 0; b < NUM_BANDS; b++) {
     const arr = new Float32Array(NUM_RAYS);
     arr.fill(-1.5);
     bands.push(arr);
+    bandDists.push(new Float32Array(NUM_RAYS));
   }
   const skylineAngle = new Float32Array(NUM_RAYS);
   const skylineDist = new Float32Array(NUM_RAYS);
   skylineAngle.fill(-1.5);
 
-  // 1. Cast 360° spherical rays into 8 distance bands
+  // 1. Cast 360° spherical rays into 9 distance bands, recording crest angle + exact distance
   for (let r = 0; r < NUM_RAYS; r++) {
     const azRad = (r * (360.0 / NUM_RAYS)) * DEG;
     const sinAz = Math.sin(azRad);
@@ -234,7 +237,10 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
 
       const b = STEP_BAND_U8[s];
       const bArr = bands[b];
-      if (angle > bArr[r]) bArr[r] = angle;
+      if (angle > bArr[r]) {
+        bArr[r] = angle;
+        bandDists[b][r] = dist;
+      }
 
       if (angle > maxSky) {
         maxSky = angle;
@@ -281,7 +287,7 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
         nearestPeak = { name: pName, ele: pEle, distM };
       }
 
-      if (distM < 110) continue;
+      if (distM < 25) continue;
 
       // Choose realistic visual target elevation based on feature category
       let effEle;
@@ -369,6 +375,7 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
     numRays: NUM_RAYS,
     bandLimitsM: BAND_LIMITS_M,
     bands,
+    bandDists,
     skylineAngle,
     skylineDist,
     peaks: visiblePeaks,
@@ -412,6 +419,7 @@ self.onmessage = async (e) => {
       const result = computeHorizonAndPeaks(msg.lat, msg.lon, msg.eyeHeightM ?? 2.0);
       const transfers = [result.skylineAngle.buffer, result.skylineDist.buffer];
       for (const b of result.bands) transfers.push(b.buffer);
+      for (const bd of result.bandDists) transfers.push(bd.buffer);
       self.postMessage({ id: msg.id, ok: true, result }, transfers);
       return;
     }
