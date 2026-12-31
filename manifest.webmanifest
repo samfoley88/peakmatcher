@@ -1,0 +1,19 @@
+{
+  "name": "PeakMatcher",
+  "short_name": "PeakMatcher",
+  "description": "Offline-first minimalist 2D mountain horizon and peak identifier synced with your phone compass.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f7f6f2",
+  "theme_color": "#18202a",
+  "icons": [
+    {
+      "src": "icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

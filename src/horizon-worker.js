@@ -1,0 +1,420 @@
+// Web Worker: Decompresses PMD1 DEM tiles & computes 360° 8-band horizon + visible terrain/coastal features
+// Uses Earth curvature + atmospheric refraction (R_eff ≈ 7,323 km) and computes auto sea-horizon range from observer height.
+
+const DEG = Math.PI / 180;
+const RAD = 180 / Math.PI;
+const R_EARTH = 6371000.0;
+const REFRACTION_K = 0.13;
+const R_EFF = R_EARTH / (1.0 - REFRACTION_K); // ~7,322,989 m
+
+const NUM_RAYS = 1440; // 0.25° angular resolution across full 360°
+// 8 fine depth bands so close headlands, islands & hills separate cleanly from distant moorland
+const BAND_LIMITS_M = [600, 1500, 3000, 6000, 12000, 25000, 50000, 95000];
+const NUM_BANDS = BAND_LIMITS_M.length;
+const MAX_RANGE_M = BAND_LIMITS_M[NUM_BANDS - 1];
+
+// Precompute adaptive radial stepping schedule (25m steps near observer -> 420m at long range)
+const STEP_DISTS = [];
+const STEP_BAND = [];
+{
+  let d = 45;
+  let b = 0;
+  while (d <= MAX_RANGE_M) {
+    while (b < NUM_BANDS - 1 && d > BAND_LIMITS_M[b]) b++;
+    STEP_DISTS.push(d);
+    STEP_BAND.push(b);
+    if (d < 1500) d += 25;
+    else if (d < 4000) d += 50;
+    else if (d < 12000) d += 100;
+    else if (d < 35000) d += 220;
+    else d += 420;
+  }
+}
+const NUM_STEPS = STEP_DISTS.length;
+const STEP_DIST_F32 = new Float32Array(STEP_DISTS);
+const STEP_BAND_U8 = new Uint8Array(STEP_BAND);
+const STEP_COS_ANG = new Float64Array(NUM_STEPS);
+const STEP_SIN_ANG = new Float64Array(NUM_STEPS);
+const STEP_CURV_DROP = new Float32Array(NUM_STEPS);
+for (let i = 0; i < NUM_STEPS; i++) {
+  const dist = STEP_DISTS[i];
+  const ang = dist / R_EARTH;
+  STEP_COS_ANG[i] = Math.cos(ang);
+  STEP_SIN_ANG[i] = Math.sin(ang);
+  STEP_CURV_DROP[i] = (dist * dist) / (2.0 * R_EFF);
+}
+
+const demCache = new Map();
+let cachedPeaks = null; // v2: [lat, lon, ele, importance, cat, name]
+
+async function gunzipBuffer(buf) {
+  // Auto-detect gzip magic bytes (0x1f 0x8b): some static hosts/CDNs transparently decompress .gz responses
+  const head = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
+  if (head.length < 2 || head[0] !== 0x1f || head[1] !== 0x8b) {
+    return buf;
+  }
+  const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return await new Response(stream).arrayBuffer();
+}
+
+function decodePmd1(rawBuf) {
+  const dv = new DataView(rawBuf);
+  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+  if (magic !== 'PMD1') throw new Error('Invalid DEM magic: ' + magic);
+
+  const width = dv.getUint16(4, true);
+  const height = dv.getUint16(6, true);
+  const minLat = dv.getFloat32(8, true);
+  const maxLat = dv.getFloat32(12, true);
+  const minLon = dv.getFloat32(16, true);
+  const maxLon = dv.getFloat32(20, true);
+  const flags = dv.getUint32(28, true);
+
+  const n = width * height;
+  const out = new Int16Array(n);
+  const bytes = new Uint8Array(rawBuf);
+
+  if (flags & 1) {
+    const hiOff = 32;
+    const loOff = 32 + n;
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      let prev = 0;
+      for (let x = 0; x < width; x++) {
+        const i = row + x;
+        const u = (bytes[hiOff + i] << 8) | bytes[loOff + i];
+        const delta = (u >>> 1) ^ -(u & 1);
+        prev += delta;
+        out[i] = prev;
+      }
+    }
+  } else {
+    out.set(new Int16Array(rawBuf, 32, n));
+  }
+
+  return { width, height, minLat, maxLat, minLon, maxLon, data: out };
+}
+
+let activeTileGrid = new Map();
+
+function rebuildActiveTileGrid() {
+  activeTileGrid = new Map();
+  for (const tile of demCache.values()) {
+    const lf = Math.round(tile.minLat);
+    const lof = Math.round(tile.minLon);
+    activeTileGrid.set(lf * 1000 + lof, tile);
+  }
+}
+
+function sampleDem(lat, lon) {
+  const lf = Math.floor(lat);
+  const lof = Math.floor(lon);
+  const tile = activeTileGrid.get(lf * 1000 + lof);
+  if (!tile) return 0;
+
+  const w = tile.width;
+  const h = tile.height;
+  const u = (lon - tile.minLon) * (w - 1);
+  const v = (tile.maxLat - lat) * (h - 1);
+
+  const x0 = Math.max(0, Math.min(w - 2, u | 0));
+  const y0 = Math.max(0, Math.min(h - 2, v | 0));
+  const fx = Math.max(0, Math.min(1, u - x0));
+  const fy = Math.max(0, Math.min(1, v - y0));
+
+  const data = tile.data;
+  const row0 = y0 * w + x0;
+  const row1 = row0 + w;
+  const top = data[row0] + (data[row0 + 1] - data[row0]) * fx;
+  const bot = data[row1] + (data[row1 + 1] - data[row1]) * fx;
+  return top + (bot - top) * fy;
+}
+
+// Local 3x3 (~60-90m) max sample so shoreline headlands/points get their actual cliff crest height
+function sampleDemLocalMax(lat, lon) {
+  const lf = Math.floor(lat);
+  const lof = Math.floor(lon);
+  const tile = activeTileGrid.get(lf * 1000 + lof);
+  if (!tile) return 0;
+
+  const w = tile.width;
+  const h = tile.height;
+  const cx = Math.max(0, Math.min(w - 1, Math.round((lon - tile.minLon) * (w - 1))));
+  const cy = Math.max(0, Math.min(h - 1, Math.round((tile.maxLat - lat) * (h - 1))));
+  const data = tile.data;
+  let best = -500;
+  for (let dy = -2; dy <= 2; dy++) {
+    const y = cy + dy;
+    if (y < 0 || y >= h) continue;
+    const row = y * w;
+    for (let dx = -2; dx <= 2; dx++) {
+      const x = cx + dx;
+      if (x < 0 || x >= w) continue;
+      const val = data[row + x];
+      if (val > best) best = val;
+    }
+  }
+  return best > -400 ? best : 0;
+}
+
+function hasDemCoverage(lat, lon) {
+  const lf = Math.floor(lat);
+  const lof = Math.floor(lon);
+  return activeTileGrid.has(lf * 1000 + lof);
+}
+
+function distanceAndBearing(lat1Rad, lon1Rad, sinLat1, cosLat1, lat2Deg, lon2Deg) {
+  const lat2 = lat2Deg * DEG;
+  const lon2 = lon2Deg * DEG;
+  const dLat = lat2 - lat1Rad;
+  const dLon = lon2 - lon1Rad;
+
+  const sinDLat = Math.sin(dLat * 0.5);
+  const sinDLon = Math.sin(dLon * 0.5);
+  const cosLat2 = Math.cos(lat2);
+  const a = sinDLat * sinDLat + cosLat1 * cosLat2 * sinDLon * sinDLon;
+  const distM = 2.0 * R_EARTH * Math.asin(Math.min(1.0, Math.sqrt(a)));
+
+  const y = Math.sin(dLon) * cosLat2;
+  const x = cosLat1 * Math.sin(lat2) - sinLat1 * cosLat2 * Math.cos(dLon);
+  const azDeg = (Math.atan2(y, x) * RAD + 360.0) % 360.0;
+  return { distM, azDeg };
+}
+
+// Theoretical sea-horizon distance in meters from observer elevation (includes atmospheric refraction)
+function calcAutoViewDistanceM(obsEleM) {
+  const h = Math.max(1.5, obsEleM);
+  const horizonM = Math.sqrt(2.0 * R_EFF * h);
+  return Math.round(Math.max(4000, Math.min(MAX_RANGE_M, horizonM)));
+}
+
+function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
+  const t0 = performance.now();
+
+  const groundEle = Math.max(0, sampleDem(obsLat, obsLon));
+  const obsEle = groundEle + eyeHeightM;
+  const autoMaxDistM = calcAutoViewDistanceM(obsEle);
+  const inCoverage = hasDemCoverage(obsLat, obsLon);
+
+  const lat0 = obsLat * DEG;
+  const lon0 = obsLon * DEG;
+  const sinLat0 = Math.sin(lat0);
+  const cosLat0 = Math.cos(lat0);
+
+  const bands = [];
+  for (let b = 0; b < NUM_BANDS; b++) {
+    const arr = new Float32Array(NUM_RAYS);
+    arr.fill(-1.5);
+    bands.push(arr);
+  }
+  const skylineAngle = new Float32Array(NUM_RAYS);
+  const skylineDist = new Float32Array(NUM_RAYS);
+  skylineAngle.fill(-1.5);
+
+  // 1. Cast 360° spherical rays into 8 distance bands
+  for (let r = 0; r < NUM_RAYS; r++) {
+    const azRad = (r * (360.0 / NUM_RAYS)) * DEG;
+    const sinAz = Math.sin(azRad);
+    const cosAz = Math.cos(azRad);
+
+    let maxSky = -1.5;
+    let maxSkyD = 0;
+
+    for (let s = 0; s < NUM_STEPS; s++) {
+      const cosAng = STEP_COS_ANG[s];
+      const sinAng = STEP_SIN_ANG[s];
+
+      const sinLat = sinLat0 * cosAng + cosLat0 * sinAng * cosAz;
+      const lat = Math.asin(Math.max(-1, Math.min(1, sinLat)));
+      const lon = lon0 + Math.atan2(sinAz * sinAng * cosLat0, cosAng - sinLat0 * sinLat);
+
+      const elev = sampleDem(lat * RAD, lon * RAD);
+      const dist = STEP_DIST_F32[s];
+      const angle = Math.atan2(elev - obsEle - STEP_CURV_DROP[s], dist);
+
+      const b = STEP_BAND_U8[s];
+      const bArr = bands[b];
+      if (angle > bArr[r]) bArr[r] = angle;
+
+      if (angle > maxSky) {
+        maxSky = angle;
+        maxSkyD = dist;
+      }
+    }
+
+    skylineAngle[r] = maxSky;
+    skylineDist[r] = maxSkyD;
+  }
+
+  // 2. Test feature visibility & line-of-sight occlusion across all categories
+  const visiblePeaks = [];
+  let nearestPeak = null;
+  let nearestPeakDist = Infinity;
+
+  if (cachedPeaks && cachedPeaks.length > 0) {
+    const dLatBox = MAX_RANGE_M / 111000.0;
+    const dLonBox = MAX_RANGE_M / (111000.0 * Math.max(0.15, cosLat0));
+    const minLat = obsLat - dLatBox;
+    const maxLat = obsLat + dLatBox;
+    const minLon = obsLon - dLonBox;
+    const maxLon = obsLon + dLonBox;
+
+    for (let i = 0; i < cachedPeaks.length; i++) {
+      const p = cachedPeaks[i];
+      const pLat = p[0];
+      const pLon = p[1];
+      if (pLat < minLat || pLat > maxLat || pLon < minLon || pLon > maxLon) continue;
+
+      const { distM, azDeg } = distanceAndBearing(lat0, lon0, sinLat0, cosLat0, pLat, pLon);
+      if (distM > MAX_RANGE_M) continue;
+
+      const pEle = p[2];
+      const pImp = p[3];
+      // Support v3 ([lat,lon,ele,imp,cat,name,meta?]), v2 ([lat,lon,ele,imp,cat,name]), and v1
+      const isV2Plus = p.length >= 6;
+      const pCat = isV2Plus ? p[4] : 0;
+      const pName = isV2Plus ? p[5] : p[4];
+      const pMeta = p.length >= 7 && p[6] ? p[6] : null;
+
+      if (distM < nearestPeakDist && pCat <= 3) {
+        nearestPeakDist = distM;
+        nearestPeak = { name: pName, ele: pEle, distM };
+      }
+
+      if (distM < 110) continue;
+
+      // Choose realistic visual target elevation based on feature category
+      let effEle;
+      if (pCat <= 3) {
+        // Peak, hill, headland, or island: snap up to local 60-90m DEM crest so shoreline points sit on cliffs
+        const demCrest = sampleDemLocalMax(pLat, pLon);
+        effEle = Math.max(pEle, demCrest, pCat >= 2 ? 6 : 0);
+      } else if (pCat === 4) {
+        // Landmark (lighthouse, breakwater, fort, castle)
+        const demCrest = sampleDemLocalMax(pLat, pLon);
+        effEle = Math.max(pEle, demCrest, 8);
+      } else if (pCat === 5) {
+        // Bay: water surface level
+        effEle = 2;
+      } else {
+        // Village / town
+        const demPt = sampleDem(pLat, pLon);
+        effEle = Math.max(pEle, demPt, 6);
+      }
+
+      const curvDrop = (distM * distM) / (2.0 * R_EFF);
+      const peakAngle = Math.atan2(effEle - obsEle - curvDrop, distM);
+
+      // Strict line-of-sight occlusion test: cut off any feature hidden behind closer terrain
+      const azRad = azDeg * DEG;
+      const sinAz = Math.sin(azRad);
+      const cosAz = Math.cos(azRad);
+      // Keep margin tight so cliffs/headlands right in front of bays or villages are never skipped
+      const margin = pCat >= 4
+        ? 55
+        : pCat >= 2
+          ? Math.min(120, Math.max(55, distM * 0.025))
+          : Math.min(150, Math.max(60, distM * 0.022));
+      const stopDist = Math.max(50, distM - margin);
+
+      let blockingAngle = -1.5;
+      for (let s = 0; s < NUM_STEPS; s++) {
+        const d = STEP_DIST_F32[s];
+        if (d >= stopDist) break;
+        const cosAng = STEP_COS_ANG[s];
+        const sinAng = STEP_SIN_ANG[s];
+        const sinLat = sinLat0 * cosAng + cosLat0 * sinAng * cosAz;
+        const lat = Math.asin(Math.max(-1, Math.min(1, sinLat)));
+        const lon = lon0 + Math.atan2(sinAz * sinAng * cosLat0, cosAng - sinLat0 * sinLat);
+        const h = sampleDem(lat * RAD, lon * RAD);
+        const a = Math.atan2(h - obsEle - STEP_CURV_DROP[s], d);
+        if (a > blockingAngle) blockingAngle = a;
+      }
+
+      // Tight angular tolerance (0.04° for bays/villages/landmarks; 0.11° for summits/headlands to absorb 30m DEM grid rounding)
+      const tolRad = pCat >= 4 ? 0.0007 : 0.0019;
+      if (peakAngle < blockingAngle - tolRad) continue;
+
+      const rayIdx = Math.round((azDeg / 360.0) * NUM_RAYS) % NUM_RAYS;
+      const skyA = skylineAngle[rayIdx];
+      const onSkyline = peakAngle >= skyA - 0.0045;
+      const displayAngle = (onSkyline && pCat <= 3) ? Math.max(peakAngle, skyA) : peakAngle;
+
+      visiblePeaks.push({
+        name: pName,
+        lat: pLat,
+        lon: pLon,
+        ele: Math.round(effEle),
+        distM: Math.round(distM),
+        azDeg,
+        angleRad: displayAngle,
+        cat: pCat,
+        imp: pImp,
+        onSkyline,
+        meta: pMeta,
+      });
+    }
+  }
+
+  const elapsedMs = Math.round(performance.now() - t0);
+
+  return {
+    obsLat,
+    obsLon,
+    groundEle: Math.round(groundEle),
+    obsEle: Math.round(obsEle),
+    autoMaxDistM,
+    inCoverage,
+    numRays: NUM_RAYS,
+    bandLimitsM: BAND_LIMITS_M,
+    bands,
+    skylineAngle,
+    skylineDist,
+    peaks: visiblePeaks,
+    nearestPeak: nearestPeak && nearestPeak.distM < 350 ? nearestPeak : null,
+    elapsedMs,
+  };
+}
+
+self.onmessage = async (e) => {
+  const msg = e.data;
+  try {
+    if (msg.type === 'loadPeaks') {
+      if (msg.gzBuffer) {
+        const raw = await gunzipBuffer(msg.gzBuffer);
+        const text = new TextDecoder().decode(raw);
+        const parsed = JSON.parse(text);
+        cachedPeaks = parsed.peaks || [];
+      }
+      self.postMessage({ id: msg.id, ok: true, count: cachedPeaks ? cachedPeaks.length : 0 });
+      return;
+    }
+
+    if (msg.type === 'loadTile') {
+      if (!demCache.has(msg.tileId) && msg.gzBuffer) {
+        const raw = await gunzipBuffer(msg.gzBuffer);
+        const grid = decodePmd1(raw);
+        demCache.set(msg.tileId, grid);
+        rebuildActiveTileGrid();
+      }
+      self.postMessage({ id: msg.id, ok: true, tileId: msg.tileId });
+      return;
+    }
+
+    if (msg.type === 'hasTiles') {
+      const missing = (msg.tileIds || []).filter((id) => !demCache.has(id));
+      self.postMessage({ id: msg.id, ok: true, missing });
+      return;
+    }
+
+    if (msg.type === 'compute') {
+      const result = computeHorizonAndPeaks(msg.lat, msg.lon, msg.eyeHeightM ?? 2.0);
+      const transfers = [result.skylineAngle.buffer, result.skylineDist.buffer];
+      for (const b of result.bands) transfers.push(b.buffer);
+      self.postMessage({ id: msg.id, ok: true, result }, transfers);
+      return;
+    }
+  } catch (err) {
+    self.postMessage({ id: msg.id, ok: false, error: err?.message || String(err) });
+  }
+};

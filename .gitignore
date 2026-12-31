@@ -1,0 +1,6 @@
+# Temporary raw downloads / OS artifacts
+data/_raw_cache/
+*.tif
+.DS_Store
+Thumbs.db
+desktop.ini

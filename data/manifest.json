@@ -1,0 +1,110 @@
+﻿{
+    "schema":  "peakmatcher-manifest-v1",
+    "generatedUtc":  "2026-12-31T00:40:16Z",
+    "region":  "Devon \u0026 South West UK",
+    "demSource":  "Copernicus DEM GLO-30 (ESA/Airbus)",
+    "peaksSource":  "OpenStreetMap (ODbL) + GeoNames (CC BY 4.0)",
+    "downsample":  1,
+    "bbox":  {
+                 "minLat":  50,
+                 "maxLat":  52,
+                 "minLon":  -6,
+                 "maxLon":  -2
+             },
+    "peaks":  {
+                  "file":  "data/peaks.json.gz",
+                  "count":  7577,
+                  "bytes":  245836
+              },
+    "tiles":  [
+                  {
+                      "id":  "N50W006",
+                      "lat":  50,
+                      "lon":  -6,
+                      "width":  2400,
+                      "height":  3600,
+                      "minElev":  -4,
+                      "maxElev":  252,
+                      "bytes":  587748,
+                      "file":  "data/dem/N50W006.dem.gz"
+                  },
+                  {
+                      "id":  "N50W005",
+                      "lat":  50,
+                      "lon":  -5,
+                      "width":  2400,
+                      "height":  3600,
+                      "minElev":  -4,
+                      "maxElev":  617,
+                      "bytes":  2028583,
+                      "file":  "data/dem/N50W005.dem.gz"
+                  },
+                  {
+                      "id":  "N50W004",
+                      "lat":  50,
+                      "lon":  -4,
+                      "width":  2400,
+                      "height":  3600,
+                      "minElev":  -42,
+                      "maxElev":  602,
+                      "bytes":  2172443,
+                      "file":  "data/dem/N50W004.dem.gz"
+                  },
+                  {
+                      "id":  "N50W003",
+                      "lat":  50,
+                      "lon":  -3,
+                      "width":  2400,
+                      "height":  3600,
+                      "minElev":  -4,
+                      "maxElev":  290,
+                      "bytes":  1299904,
+                      "file":  "data/dem/N50W003.dem.gz"
+                  },
+                  {
+                      "id":  "N51W006",
+                      "lat":  51,
+                      "lon":  -6,
+                      "width":  2400,
+                      "height":  3600,
+                      "minElev":  -5,
+                      "maxElev":  177,
+                      "bytes":  226553,
+                      "file":  "data/dem/N51W006.dem.gz"
+                  },
+                  {
+                      "id":  "N51W005",
+                      "lat":  51,
+                      "lon":  -5,
+                      "width":  2400,
+                      "height":  3600,
+                      "minElev":  -18,
+                      "maxElev":  534,
+                      "bytes":  1500629,
+                      "file":  "data/dem/N51W005.dem.gz"
+                  },
+                  {
+                      "id":  "N51W004",
+                      "lat":  51,
+                      "lon":  -4,
+                      "width":  2400,
+                      "height":  3600,
+                      "minElev":  -8,
+                      "maxElev":  882,
+                      "bytes":  3095784,
+                      "file":  "data/dem/N51W004.dem.gz"
+                  },
+                  {
+                      "id":  "N51W003",
+                      "lat":  51,
+                      "lon":  -3,
+                      "width":  2400,
+                      "height":  3600,
+                      "minElev":  -9,
+                      "maxElev":  517,
+                      "bytes":  3424152,
+                      "file":  "data/dem/N51W003.dem.gz"
+                  }
+              ],
+    "totalBytes":  14581632
+}
