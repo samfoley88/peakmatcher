@@ -10,13 +10,17 @@ const DEG = Math.PI / 180;
 const KM_PER_MILE = 1.609344;
 // Effective Earth diameter factor with standard atmospheric refraction (2 * R_eff / 1000 ≈ 14.646 km per metre of height)
 const TWO_REFF_KM_PER_M = 14.646;
-const MAX_SIGHTLINE_HALO_KM = 285;
+const MAX_SIGHTLINE_HALO_KM = 225;
 
-// Two-height geometric line-of-sight distance in km between vantage (h1M) and target mountain (h2M)
+// Practical clear-air sightline distance in km between vantage (h1M) and target mountain (h2M).
+// Combines geometric Earth-curvature horizon with a realistic prominence/haze ceiling so
+// flatlands/low hills stay compact (~30-65 km) while 4,000m-8,800m giants reach up to 225 km.
 export function calcSightlineKm(h1M, h2M) {
-  const d1 = Math.sqrt(TWO_REFF_KM_PER_M * Math.max(15, h1M || 0));
-  const d2 = Math.sqrt(TWO_REFF_KM_PER_M * Math.max(0, h2M || 0));
-  return Math.min(MAX_SIGHTLINE_HALO_KM, d1 + d2);
+  const geomKm =
+    Math.sqrt(TWO_REFF_KM_PER_M * Math.max(25, h1M || 0)) +
+    Math.sqrt(TWO_REFF_KM_PER_M * Math.max(0, h2M || 0));
+  const practicalHazeCapKm = Math.min(MAX_SIGHTLINE_HALO_KM, 25 + 0.048 * Math.max(0, h2M || 0));
+  return Math.min(geomKm, practicalHazeCapKm);
 }
 
 async function gunzipJsonResponse(resp) {
@@ -563,9 +567,9 @@ export class OfflineDatastore {
     return scored.slice(0, 60).map((s) => s.status);
   }
 
-  // Compute physics-driven outward sightline halo tiles & cross-border feature packs visible from a set of core tiles.
-  // Scales automatically by tallest mountains in & around the core area (flatlands ~55 km; Rockies/Himalayas/Alaska up to 285 km!).
-  computeSightlineHalo(coreTileIds, coreLeafPacks, installedState) {
+  // Compute physics-driven outward sightline halo tiles & cross-border feature packs visible from a region's actual bbox
+  // (measures from the true region bbox rather than overhanging 1°x1° square tile corners!).
+  computeSightlineHalo(coreTileIds, coreLeafPacks, installedState, coreBbox = null) {
     const tilesMap = this.catalog?.tiles || {};
     const { demSet, peakKeys, packVersions } = installedState;
     const coreTileSet = new Set(coreTileIds);
@@ -575,25 +579,41 @@ export class OfflineDatastore {
       return { haloTileIds: [], haloLeafPacks: [], haloMissingBytes: 0, haloTotalBytes: 0, tallestPeakM: 0, maxReachKm: 0 };
     }
 
-    // Core bounding box + highest vantage elevation inside the core area
+    // Use true feature bbox from leaf packs (never overhanging outer corners of 1°x1° tiles)
     let cMinLat = 90, cMaxLat = -90, cMinLon = 180, cMaxLon = -180;
     let coreMaxElev = 60;
-    const coreRects = [];
-    for (const tid of coreTileIds) {
-      const p = parseTileId(tid);
-      if (!p) continue;
-      coreRects.push(p);
-      if (p.lat < cMinLat) cMinLat = p.lat;
-      if (p.lat + 1 > cMaxLat) cMaxLat = p.lat + 1;
-      if (p.lon < cMinLon) cMinLon = p.lon;
-      if (p.lon + 1 > cMaxLon) cMaxLon = p.lon + 1;
-      const elev = tilesMap[tid]?.[2] || 0;
-      if (elev > coreMaxElev) coreMaxElev = elev;
+    if (coreBbox && coreBbox.length === 4) {
+      [cMinLat, cMinLon, cMaxLat, cMaxLon] = coreBbox;
+    } else {
+      for (const lp of coreLeafPacks) {
+        if (lp.bbox && lp.bbox.length === 4) {
+          if (lp.bbox[0] < cMinLat) cMinLat = lp.bbox[0];
+          if (lp.bbox[1] < cMinLon) cMinLon = lp.bbox[1];
+          if (lp.bbox[2] > cMaxLat) cMaxLat = lp.bbox[2];
+          if (lp.bbox[3] > cMaxLon) cMaxLon = lp.bbox[3];
+        }
+        if (lp.maxElev && lp.maxElev > coreMaxElev) coreMaxElev = lp.maxElev;
+      }
+    }
+    if (cMinLat > cMaxLat) {
+      for (const tid of coreTileIds) {
+        const p = parseTileId(tid);
+        if (!p) continue;
+        if (p.lat < cMinLat) cMinLat = p.lat;
+        if (p.lat + 1 > cMaxLat) cMaxLat = p.lat + 1;
+        if (p.lon < cMinLon) cMinLon = p.lon;
+        if (p.lon + 1 > cMaxLon) cMaxLon = p.lon + 1;
+      }
+    }
+    if (coreMaxElev <= 60) {
+      for (const tid of coreTileIds) {
+        const elev = tilesMap[tid]?.[2] || 0;
+        if (elev > coreMaxElev) coreMaxElev = elev;
+      }
     }
 
-    // Coarse degree pre-filter (~300 km max reach)
-    const dLatPad = 3.0;
-    const dLonPad = Math.min(12.0, 3.0 / Math.max(0.2, Math.cos(((cMinLat + cMaxLat) * 0.5) * DEG)));
+    const dLatPad = 2.4;
+    const dLonPad = Math.min(10.0, 2.4 / Math.max(0.2, Math.cos(((cMinLat + cMaxLat) * 0.5) * DEG)));
     const haloTileIds = [];
     const haloPackMap = new Map();
     let tallestPeakM = coreMaxElev;
@@ -605,28 +625,11 @@ export class OfflineDatastore {
       if (t.lat + 1 < cMinLat - dLatPad || t.lat > cMaxLat + dLatPad) continue;
       if (t.lon + 1 < cMinLon - dLonPad || t.lon > cMaxLon + dLonPad) continue;
 
-      // Exact distance from nearest core tile to candidate tile t
-      const midLat = t.lat + 0.5;
-      const midLon = t.lon + 0.5;
-      // Fast distance to core bbox first
-      const boxDistKm = distToBoxKm(
-        Math.max(t.lat, Math.min(t.lat + 1, (cMinLat + cMaxLat) * 0.5)),
-        Math.max(t.lon, Math.min(t.lon + 1, (cMinLon + cMaxLon) * 0.5)),
-        cMinLat, cMaxLat, cMinLon, cMaxLon
-      );
+      // Exact shortest distance between true region bbox and candidate tile t
+      const nearLat = Math.max(cMinLat, Math.min(cMaxLat, t.lat + 0.5));
+      const nearLon = Math.max(cMinLon, Math.min(cMaxLon, t.lon + 0.5));
+      const minDistKm = distToBoxKm(nearLat, nearLon, t.lat, t.lat + 1, t.lon, t.lon + 1);
       const reachKm = calcSightlineKm(coreMaxElev, t.maxElev);
-      if (boxDistKm > reachKm + 80) continue;
-
-      // Precise tile-to-core distance
-      let minDistKm = Infinity;
-      for (let j = 0; j < coreRects.length; j++) {
-        const cr = coreRects[j];
-        const nearLat = Math.max(cr.lat, Math.min(cr.lat + 1, midLat));
-        const nearLon = Math.max(cr.lon, Math.min(cr.lon + 1, midLon));
-        const d = distToBoxKm(nearLat, nearLon, t.lat, t.lat + 1, t.lon, t.lon + 1);
-        if (d < minDistKm) minDistKm = d;
-        if (minDistKm <= 1) break;
-      }
 
       if (minDistKm <= reachKm) {
         haloTileIds.push(t.id);
@@ -665,18 +668,26 @@ export class OfflineDatastore {
     };
   }
 
-  // Compute exact tiles + optional tall-mountain horizon halo + suggested regional packs for an X-mile travel radius
-  getRadiusPlan(lat, lon, radiusMiles, installedState, includeHorizonHalo = true) {
-    const radiusKm = Math.max(5, radiusMiles) * KM_PER_MILE;
+  // Compute exact tiles + optional tall-mountain horizon halo + suggested regional packs for an X-mile/km travel radius.
+  // Measures BOTH core and halo directly from (lat, lon) so overhanging tile corners never inflate the halo!
+  getRadiusPlan(lat, lon, radiusMiles, installedState, includeHorizonHalo = true, radiusKmOverride = null) {
+    const radiusKm = radiusKmOverride !== null ? Math.max(5, radiusKmOverride) : Math.max(5, radiusMiles) * KM_PER_MILE;
     const tiles = this.catalog?.tiles || {};
     const { demSet, peakKeys, packVersions } = installedState;
 
-    // 1. Core travel-radius tiles
+    // 1. Core travel-radius tiles + true interior vantage elevation (ignore overhanging far corners!)
     const coreTileIds = [];
+    let vantageElev = 60;
     for (let i = 0; i < this.tileIndex.length; i++) {
       const t = this.tileIndex[i];
       const d = distToBoxKm(lat, lon, t.lat, t.lat + 1, t.lon, t.lon + 1);
-      if (d <= radiusKm) coreTileIds.push(t.id);
+      if (d <= radiusKm) {
+        coreTileIds.push(t.id);
+        const dCenter = haversineKm(lat, lon, t.lat + 0.5, t.lon + 0.5);
+        if (dCenter <= radiusKm + 25 && t.maxElev > vantageElev) {
+          vantageElev = t.maxElev;
+        }
+      }
     }
     coreTileIds.sort();
     const coreTileSet = new Set(coreTileIds);
@@ -691,19 +702,59 @@ export class OfflineDatastore {
       if (overlap === 0) continue;
       const b = lp.bbox;
       const dBox = b ? distToBoxKm(lat, lon, b[0], b[2], b[1], b[3]) : 9999;
-      if (dBox <= radiusKm + 25) overlapping.push({ lp, overlap, dBox });
+      if (dBox <= radiusKm + 20) overlapping.push({ lp, overlap, dBox });
     }
     overlapping.sort((a, b) => a.dBox - b.dBox || b.overlap - a.overlap);
     const coreLeafPacks = overlapping.map((o) => o.lp);
+    const corePackIds = new Set(coreLeafPacks.map((p) => p.id));
 
-    // 3. Sightline halo tiles & cross-border feature packs visible from inside the travel circle
-    const halo = this.computeSightlineHalo(coreTileIds, coreLeafPacks, installedState);
+    // 3. Sightline halo measured directly outward from the travel circle edge (radiusKm + practicalSightline(vantage, tile))
+    const haloTileIds = [];
+    const haloPackMap = new Map();
+    let haloTallestPeakM = vantageElev;
+    let haloMaxReachKm = 0;
+
+    if (coreTileIds.length > 0) {
+      const maxSearchKm = radiusKm + MAX_SIGHTLINE_HALO_KM;
+      const dLatPad = maxSearchKm / 111.0 + 1.1;
+      const dLonPad = Math.min(20.0, dLatPad / Math.max(0.2, Math.cos(lat * DEG)));
+
+      for (let i = 0; i < this.tileIndex.length; i++) {
+        const t = this.tileIndex[i];
+        if (coreTileSet.has(t.id)) continue;
+        if (t.lat + 1 < lat - dLatPad || t.lat > lat + dLatPad) continue;
+        if (t.lon + 1 < lon - dLonPad || t.lon > lon + dLonPad) continue;
+
+        const d = distToBoxKm(lat, lon, t.lat, t.lat + 1, t.lon, t.lon + 1);
+        const reachKm = calcSightlineKm(vantageElev, t.maxElev);
+        if (d <= radiusKm + reachKm) {
+          haloTileIds.push(t.id);
+          if (t.maxElev > haloTallestPeakM) haloTallestPeakM = t.maxElev;
+          if (reachKm > haloMaxReachKm) haloMaxReachKm = reachKm;
+          const leaves = this.tileToLeaves.get(t.id);
+          if (leaves) {
+            for (const lp of leaves) {
+              if (!corePackIds.has(lp.id)) haloPackMap.set(lp.id, lp);
+            }
+          }
+        }
+      }
+    }
+
+    const haloLeafPacks = [...haloPackMap.values()];
+    let haloMissingBytes = 0;
+    for (const tid of haloTileIds) {
+      if (!demSet.has(tid)) haloMissingBytes += tiles[tid]?.[0] || 0;
+    }
+    for (const lp of haloLeafPacks) {
+      if (!peakKeys.has(lp.id) || packVersions[lp.id] !== lp.v) haloMissingBytes += lp.peaksBytes || 0;
+    }
 
     const tileIds = includeHorizonHalo
-      ? [...new Set([...coreTileIds, ...halo.haloTileIds])].sort()
+      ? [...new Set([...coreTileIds, ...haloTileIds])].sort()
       : coreTileIds;
     const leafPacks = includeHorizonHalo
-      ? [...coreLeafPacks, ...halo.haloLeafPacks]
+      ? [...coreLeafPacks, ...haloLeafPacks]
       : coreLeafPacks;
 
     let totalBytes = 0;
@@ -723,7 +774,6 @@ export class OfflineDatastore {
     }
     const missingPacks = [];
     const updatePacks = [];
-    const corePackIds = new Set(coreLeafPacks.map((p) => p.id));
     for (const lp of leafPacks) {
       const b = lp.peaksBytes || 0;
       totalBytes += b;
@@ -748,16 +798,16 @@ export class OfflineDatastore {
     return {
       lat,
       lon,
-      radiusMiles,
+      radiusMiles: Math.round(radiusKm / KM_PER_MILE),
       radiusKm: Math.round(radiusKm),
       includeHorizonHalo,
       inSupportedRegion: coreTileIds.length > 0,
       coreTileCount: coreTileIds.length,
       coreMissingBytes,
-      haloTileCount: halo.haloTileIds.length,
-      haloMissingBytes: halo.haloMissingBytes,
-      haloTallestPeakM: halo.tallestPeakM,
-      haloMaxReachKm: halo.maxReachKm,
+      haloTileCount: haloTileIds.length,
+      haloMissingBytes,
+      haloTallestPeakM,
+      haloMaxReachKm: Math.round(haloMaxReachKm),
       tileIds,
       missingTileIds,
       cachedTileCount,

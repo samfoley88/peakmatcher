@@ -9,6 +9,7 @@
 import { getNetworkInfo, formatBytesMb } from './datastore.js';
 
 const RADIUS_STEPS_MI = [10, 25, 50, 75, 100, 150];
+const RADIUS_STEPS_KM = [15, 40, 80, 120, 160, 240];
 const KM_PER_MILE = 1.609344;
 
 export class PacksPageController {
@@ -28,7 +29,7 @@ export class PacksPageController {
     this.isOpen = false;
     this.activeTab = 'near'; // 'near' | 'browse' | 'downloaded'
     this.browseStack = []; // array of node IDs from root down
-    this.radiusMiles = 50;
+    this.radiusStepIdx = 2; // default: 50 mi / 80 km
     this.includeHorizonHalo = true;
     this.isDownloading = false;
     this.abortCtrl = null;
@@ -343,12 +344,15 @@ export class PacksPageController {
   _renderNearMe() {
     const appState = this.getState();
     const isMi = appState.distUnit === 'mi';
+    const steps = isMi ? RADIUS_STEPS_MI : RADIUS_STEPS_KM;
+    const stepVal = steps[this.radiusStepIdx] ?? steps[2];
     const plan = this.datastore.getRadiusPlan(
       appState.lat,
       appState.lon,
-      this.radiusMiles,
+      isMi ? stepVal : stepVal / KM_PER_MILE,
       this.installedState,
-      this.includeHorizonHalo
+      this.includeHorizonHalo,
+      isMi ? null : stepVal
     );
 
     this.contentEl.innerHTML = '';
@@ -359,9 +363,7 @@ export class PacksPageController {
 
     const rHead = document.createElement('div');
     rHead.className = 'packs-radius-head';
-    const distDisplay = isMi
-      ? `${this.radiusMiles} miles`
-      : `${Math.round(this.radiusMiles * KM_PER_MILE)} km`;
+    const distDisplay = isMi ? `${stepVal} miles` : `${stepVal} km`;
     rHead.innerHTML =
       `<div><strong>Download Around Current Location</strong>` +
       `<div class="pack-desc">${appState.locationName} (${appState.lat.toFixed(4)}, ${appState.lon.toFixed(4)})</div></div>` +
@@ -370,13 +372,13 @@ export class PacksPageController {
 
     const pillsRow = document.createElement('div');
     pillsRow.className = 'radius-pills';
-    for (const mi of RADIUS_STEPS_MI) {
+    for (let idx = 0; idx < steps.length; idx++) {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = `radius-pill${mi === this.radiusMiles ? ' active' : ''}`;
-      b.textContent = isMi ? `${mi} mi` : `${Math.round(mi * KM_PER_MILE)} km`;
+      b.className = `radius-pill${idx === this.radiusStepIdx ? ' active' : ''}`;
+      b.textContent = isMi ? `${steps[idx]} mi` : `${steps[idx]} km`;
       b.addEventListener('click', () => {
-        this.radiusMiles = mi;
+        this.radiusStepIdx = idx;
         this.renderBody();
       });
       pillsRow.appendChild(b);
@@ -703,7 +705,12 @@ export class PacksPageController {
       dlBtn.addEventListener('click', () => {
         // For leaf / region downloads (<= 40 tiles), automatically offer the physics sightline halo (including cross-border mountains!)
         if (this.includeHorizonHalo && st.node._tileIds.length <= 40) {
-          const halo = this.datastore.computeSightlineHalo(st.node._tileIds, st.node._leafPacks, this.installedState);
+          const halo = this.datastore.computeSightlineHalo(
+            st.node._tileIds,
+            st.node._leafPacks,
+            this.installedState,
+            st.node.bbox || null
+          );
           if (halo.haloTileIds.length > 0 && halo.haloMissingBytes > 0) {
             const fullTileIds = [...new Set([...st.node._tileIds, ...halo.haloTileIds])];
             const fullPacks = [...st.node._leafPacks, ...halo.haloLeafPacks];
