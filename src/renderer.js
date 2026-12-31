@@ -29,9 +29,9 @@ const THEMES = {
     tapeBg: 'rgba(247, 246, 242, 0.78)',
     tapeText: '#161d26',
     tapeSub: '#6a7685',
-    // 9 bands: index 0 = ultra-close foreground (darker), index 8 = farthest horizon (pale aerial mist)
-    bandFills:   ['#b3bdc9', '#bcc5d0', '#c5cdd7', '#cfd6df', '#d8dee6', '#e0e5eb', '#e7ebf0', '#eef0f4', '#f3f4f7'],
-    bandStrokes: ['#161e28', '#25303e', '#364456', '#4a596c', '#607083', '#788799', '#919fb0', '#a9b5c3', '#c0c9d4'],
+    // 11 bands: index 0 = ultra-close foreground (darker), index 10 = farthest 300 km mountain mist
+    bandFills:   ['#b3bdc9', '#bac3ce', '#c2cad4', '#cad1da', '#d2d8e0', '#dadee5', '#e1e5eb', '#e7ebf0', '#edf0f4', '#f1f3f6', '#f4f5f8'],
+    bandStrokes: ['#161e28', '#232e3b', '#313f50', '#415063', '#536376', '#67778a', '#7c8c9e', '#92a0b1', '#a7b3c2', '#bac4d0', '#cbd3dd'],
     skylineStroke: '#1a232e',
     leaderLine: 'rgba(22, 29, 38, 0.32)',
     leaderLineSkyline: 'rgba(22, 29, 38, 0.52)',
@@ -60,8 +60,8 @@ const THEMES = {
     tapeBg: 'rgba(17, 22, 29, 0.78)',
     tapeText: '#eef1f5',
     tapeSub: '#8492a3',
-    bandFills:   ['#131921', '#171f29', '#1c2632', '#222e3c', '#283647', '#2f3f53', '#364960', '#3e536d', '#475e7b'],
-    bandStrokes: ['#eef1f5', '#d5dfeb', '#bac8d8', '#9eb0c4', '#8498ae', '#6c8199', '#586d86', '#485c74', '#3b4e64'],
+    bandFills:   ['#131921', '#171f29', '#1b2430', '#202b38', '#253242', '#2b394c', '#314257', '#384b63', '#3f546f', '#465d7b', '#4d6687'],
+    bandStrokes: ['#eef1f5', '#d7e0ec', '#c0cddc', '#a9bad0', '#92a6be', '#7c92ac', '#687f9a', '#576d88', '#485d76', '#3d5168', '#33465c'],
     skylineStroke: '#eef1f5',
     leaderLine: 'rgba(238, 241, 245, 0.28)',
     leaderLineSkyline: 'rgba(238, 241, 245, 0.48)',
@@ -670,6 +670,8 @@ export class PanoramaRenderer {
       if (!isPinned) {
         if (p.occluded && !showHidden) continue;
         if (p.distM < minDistM || p.distM > maxDistM) continue;
+        // In Auto-range tall-mountain views (>60 km), don't clutter with low non-skyline lowland villages beyond their own clear-air horizon
+        if (p.clearHorizonM && p.distM > p.clearHorizonM && !p.onSkyline && (p.cat ?? 0) >= 5) continue;
       }
 
       const dAz = wrapDeltaDeg(p.azDeg, headingDeg);

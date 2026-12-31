@@ -8,6 +8,27 @@ const DB_NAME = 'peakmatcher-offline-v1';
 const DB_VERSION = 1;
 const DEG = Math.PI / 180;
 const KM_PER_MILE = 1.609344;
+// Effective Earth diameter factor with standard atmospheric refraction (2 * R_eff / 1000 ≈ 14.646 km per metre of height)
+const TWO_REFF_KM_PER_M = 14.646;
+const MAX_SIGHTLINE_HALO_KM = 285;
+
+// Two-height geometric line-of-sight distance in km between vantage (h1M) and target mountain (h2M)
+export function calcSightlineKm(h1M, h2M) {
+  const d1 = Math.sqrt(TWO_REFF_KM_PER_M * Math.max(15, h1M || 0));
+  const d2 = Math.sqrt(TWO_REFF_KM_PER_M * Math.max(0, h2M || 0));
+  return Math.min(MAX_SIGHTLINE_HALO_KM, d1 + d2);
+}
+
+async function gunzipJsonResponse(resp) {
+  const buf = await resp.arrayBuffer();
+  const head = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
+  let raw = buf;
+  if (head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b) {
+    const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+    raw = await new Response(stream).arrayBuffer();
+  }
+  return JSON.parse(new TextDecoder().decode(raw));
+}
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -173,6 +194,8 @@ export class OfflineDatastore {
     this.parentById = new Map();
     this.leafPacks = [];
     this.leafById = new Map();
+    this.tileIndex = []; // pre-parsed { id, lat, lon, bytes, local, maxElev } for fast global halo scans
+    this.tileToLeaves = new Map(); // tileId -> Set<leafPack>
   }
 
   _indexCatalog(cat) {
@@ -181,6 +204,21 @@ export class OfflineDatastore {
     this.parentById.clear();
     this.leafPacks = [];
     this.leafById.clear();
+    this.tileIndex = [];
+    this.tileToLeaves.clear();
+
+    for (const [tid, info] of Object.entries(cat.tiles || {})) {
+      const p = parseTileId(tid);
+      if (!p) continue;
+      this.tileIndex.push({
+        id: tid,
+        lat: p.lat,
+        lon: p.lon,
+        bytes: info[0] || 0,
+        local: info[1] === 1,
+        maxElev: info[2] || 0,
+      });
+    }
 
     const walk = (node, parent, pathNames) => {
       const breadcrumb = [...pathNames, node.name];
@@ -219,6 +257,14 @@ export class OfflineDatastore {
         node._isLeaf = true;
         this.leafPacks.push(node);
         this.leafById.set(node.id, node);
+        for (const tid of node._tileIds) {
+          let set = this.tileToLeaves.get(tid);
+          if (!set) {
+            set = new Set();
+            this.tileToLeaves.set(tid, set);
+          }
+          set.add(node);
+        }
       }
 
       // Compute exact full size (deduplicated DEM tiles + all leaf feature packs)
@@ -239,12 +285,12 @@ export class OfflineDatastore {
 
   async _fetchCatalogNetwork() {
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
     try {
-      const resp = await fetch('./data/catalog.json', { cache: 'no-cache', signal: ctrl?.signal });
+      const resp = await fetch('./data/catalog.json.gz', { cache: 'no-cache', signal: ctrl?.signal });
       if (timer) clearTimeout(timer);
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const cat = await resp.json();
+      const cat = await gunzipJsonResponse(resp);
       await idbPut(this.db, 'meta', 'catalog', cat);
       this._indexCatalog(cat);
       return cat;
@@ -517,44 +563,152 @@ export class OfflineDatastore {
     return scored.slice(0, 60).map((s) => s.status);
   }
 
-  // Compute exact tiles + suggested regional packs for an X-mile travel radius around (lat, lon)
-  getRadiusPlan(lat, lon, radiusMiles, installedState) {
+  // Compute physics-driven outward sightline halo tiles & cross-border feature packs visible from a set of core tiles.
+  // Scales automatically by tallest mountains in & around the core area (flatlands ~55 km; Rockies/Himalayas/Alaska up to 285 km!).
+  computeSightlineHalo(coreTileIds, coreLeafPacks, installedState) {
+    const tilesMap = this.catalog?.tiles || {};
+    const { demSet, peakKeys, packVersions } = installedState;
+    const coreTileSet = new Set(coreTileIds);
+    const corePackSet = new Set(coreLeafPacks.map((lp) => lp.id));
+
+    if (coreTileIds.length === 0) {
+      return { haloTileIds: [], haloLeafPacks: [], haloMissingBytes: 0, haloTotalBytes: 0, tallestPeakM: 0, maxReachKm: 0 };
+    }
+
+    // Core bounding box + highest vantage elevation inside the core area
+    let cMinLat = 90, cMaxLat = -90, cMinLon = 180, cMaxLon = -180;
+    let coreMaxElev = 60;
+    const coreRects = [];
+    for (const tid of coreTileIds) {
+      const p = parseTileId(tid);
+      if (!p) continue;
+      coreRects.push(p);
+      if (p.lat < cMinLat) cMinLat = p.lat;
+      if (p.lat + 1 > cMaxLat) cMaxLat = p.lat + 1;
+      if (p.lon < cMinLon) cMinLon = p.lon;
+      if (p.lon + 1 > cMaxLon) cMaxLon = p.lon + 1;
+      const elev = tilesMap[tid]?.[2] || 0;
+      if (elev > coreMaxElev) coreMaxElev = elev;
+    }
+
+    // Coarse degree pre-filter (~300 km max reach)
+    const dLatPad = 3.0;
+    const dLonPad = Math.min(12.0, 3.0 / Math.max(0.2, Math.cos(((cMinLat + cMaxLat) * 0.5) * DEG)));
+    const haloTileIds = [];
+    const haloPackMap = new Map();
+    let tallestPeakM = coreMaxElev;
+    let maxReachKm = 0;
+
+    for (let i = 0; i < this.tileIndex.length; i++) {
+      const t = this.tileIndex[i];
+      if (coreTileSet.has(t.id)) continue;
+      if (t.lat + 1 < cMinLat - dLatPad || t.lat > cMaxLat + dLatPad) continue;
+      if (t.lon + 1 < cMinLon - dLonPad || t.lon > cMaxLon + dLonPad) continue;
+
+      // Exact distance from nearest core tile to candidate tile t
+      const midLat = t.lat + 0.5;
+      const midLon = t.lon + 0.5;
+      // Fast distance to core bbox first
+      const boxDistKm = distToBoxKm(
+        Math.max(t.lat, Math.min(t.lat + 1, (cMinLat + cMaxLat) * 0.5)),
+        Math.max(t.lon, Math.min(t.lon + 1, (cMinLon + cMaxLon) * 0.5)),
+        cMinLat, cMaxLat, cMinLon, cMaxLon
+      );
+      const reachKm = calcSightlineKm(coreMaxElev, t.maxElev);
+      if (boxDistKm > reachKm + 80) continue;
+
+      // Precise tile-to-core distance
+      let minDistKm = Infinity;
+      for (let j = 0; j < coreRects.length; j++) {
+        const cr = coreRects[j];
+        const nearLat = Math.max(cr.lat, Math.min(cr.lat + 1, midLat));
+        const nearLon = Math.max(cr.lon, Math.min(cr.lon + 1, midLon));
+        const d = distToBoxKm(nearLat, nearLon, t.lat, t.lat + 1, t.lon, t.lon + 1);
+        if (d < minDistKm) minDistKm = d;
+        if (minDistKm <= 1) break;
+      }
+
+      if (minDistKm <= reachKm) {
+        haloTileIds.push(t.id);
+        if (t.maxElev > tallestPeakM) tallestPeakM = t.maxElev;
+        if (reachKm > maxReachKm) maxReachKm = reachKm;
+        const leaves = this.tileToLeaves.get(t.id);
+        if (leaves) {
+          for (const lp of leaves) {
+            if (!corePackSet.has(lp.id)) haloPackMap.set(lp.id, lp);
+          }
+        }
+      }
+    }
+
+    const haloLeafPacks = [...haloPackMap.values()];
+    let haloTotalBytes = 0;
+    let haloMissingBytes = 0;
+    for (const tid of haloTileIds) {
+      const b = tilesMap[tid]?.[0] || 0;
+      haloTotalBytes += b;
+      if (!demSet.has(tid)) haloMissingBytes += b;
+    }
+    for (const lp of haloLeafPacks) {
+      const b = lp.peaksBytes || 0;
+      haloTotalBytes += b;
+      if (!peakKeys.has(lp.id) || packVersions[lp.id] !== lp.v) haloMissingBytes += b;
+    }
+
+    return {
+      haloTileIds,
+      haloLeafPacks,
+      haloTotalBytes,
+      haloMissingBytes,
+      tallestPeakM,
+      maxReachKm: Math.round(maxReachKm),
+    };
+  }
+
+  // Compute exact tiles + optional tall-mountain horizon halo + suggested regional packs for an X-mile travel radius
+  getRadiusPlan(lat, lon, radiusMiles, installedState, includeHorizonHalo = true) {
     const radiusKm = Math.max(5, radiusMiles) * KM_PER_MILE;
     const tiles = this.catalog?.tiles || {};
     const { demSet, peakKeys, packVersions } = installedState;
 
-    // Include tiles overlapping travel radius around observer
-    const tileIds = [];
-    for (const tid of Object.keys(tiles)) {
-      const p = parseTileId(tid);
-      if (!p) continue;
-      const d = distToBoxKm(lat, lon, p.lat, p.lat + 1, p.lon, p.lon + 1);
-      if (d <= radiusKm) {
-        tileIds.push(tid);
-      }
+    // 1. Core travel-radius tiles
+    const coreTileIds = [];
+    for (let i = 0; i < this.tileIndex.length; i++) {
+      const t = this.tileIndex[i];
+      const d = distToBoxKm(lat, lon, t.lat, t.lat + 1, t.lon, t.lon + 1);
+      if (d <= radiusKm) coreTileIds.push(t.id);
     }
-    tileIds.sort();
-    const tileSet = new Set(tileIds);
+    coreTileIds.sort();
+    const coreTileSet = new Set(coreTileIds);
 
-    // Find overlapping leaf packs & score by overlap + proximity
+    // 2. Overlapping core leaf packs
     const overlapping = [];
     for (const lp of this.leafPacks) {
       let overlap = 0;
       for (const tid of lp._tileIds) {
-        if (tileSet.has(tid)) overlap++;
+        if (coreTileSet.has(tid)) overlap++;
       }
       if (overlap === 0) continue;
       const b = lp.bbox;
       const dBox = b ? distToBoxKm(lat, lon, b[0], b[2], b[1], b[3]) : 9999;
-      if (dBox <= radiusKm + 25) {
-        overlapping.push({ lp, overlap, dBox });
-      }
+      if (dBox <= radiusKm + 25) overlapping.push({ lp, overlap, dBox });
     }
     overlapping.sort((a, b) => a.dBox - b.dBox || b.overlap - a.overlap);
+    const coreLeafPacks = overlapping.map((o) => o.lp);
 
-    const leafPacks = overlapping.map((o) => o.lp);
+    // 3. Sightline halo tiles & cross-border feature packs visible from inside the travel circle
+    const halo = this.computeSightlineHalo(coreTileIds, coreLeafPacks, installedState);
+
+    const tileIds = includeHorizonHalo
+      ? [...new Set([...coreTileIds, ...halo.haloTileIds])].sort()
+      : coreTileIds;
+    const leafPacks = includeHorizonHalo
+      ? [...coreLeafPacks, ...halo.haloLeafPacks]
+      : coreLeafPacks;
+
     let totalBytes = 0;
     let missingBytes = 0;
+    let coreMissingBytes = 0;
     let cachedTileCount = 0;
     const missingTileIds = [];
     for (const tid of tileIds) {
@@ -564,19 +718,23 @@ export class OfflineDatastore {
       else {
         missingBytes += b;
         missingTileIds.push(tid);
+        if (coreTileSet.has(tid)) coreMissingBytes += b;
       }
     }
     const missingPacks = [];
     const updatePacks = [];
+    const corePackIds = new Set(coreLeafPacks.map((p) => p.id));
     for (const lp of leafPacks) {
       const b = lp.peaksBytes || 0;
       totalBytes += b;
       if (!peakKeys.has(lp.id)) {
         missingPacks.push(lp);
         missingBytes += b;
+        if (corePackIds.has(lp.id)) coreMissingBytes += b;
       } else if (packVersions[lp.id] !== lp.v) {
         updatePacks.push(lp);
         missingBytes += b;
+        if (corePackIds.has(lp.id)) coreMissingBytes += b;
       }
     }
 
@@ -592,7 +750,14 @@ export class OfflineDatastore {
       lon,
       radiusMiles,
       radiusKm: Math.round(radiusKm),
-      inSupportedRegion: tileIds.length > 0,
+      includeHorizonHalo,
+      inSupportedRegion: coreTileIds.length > 0,
+      coreTileCount: coreTileIds.length,
+      coreMissingBytes,
+      haloTileCount: halo.haloTileIds.length,
+      haloMissingBytes: halo.haloMissingBytes,
+      haloTallestPeakM: halo.tallestPeakM,
+      haloMaxReachKm: halo.maxReachKm,
       tileIds,
       missingTileIds,
       cachedTileCount,
@@ -740,18 +905,21 @@ export class OfflineDatastore {
     await idbDelete(this.db, 'meta', 'peaksVersion');
   }
 
-  // Returns ONLY cached DEM tile IDs intersecting observer's 95 km radius (zero stealth downloads)
-  async getCachedRelevantTileIds(lat, lon, maxRangeKm = 95) {
+  // Returns ONLY cached DEM tile requests within observer's 300 km sightline range,
+  // tagging <=95 km as 'near' (full detail) and 95..300 km as 'far' (260 KB LOD in worker RAM)
+  async getCachedRelevantTileRequests(lat, lon, maxRangeKm = 300) {
     if (!this.db) return [];
     const cachedKeys = await idbKeys(this.db, 'dem');
     const result = [];
     for (const tid of cachedKeys) {
       const p = parseTileId(tid);
       if (!p) continue;
-      if (distToBoxKm(lat, lon, p.lat, p.lat + 1, p.lon, p.lon + 1) <= maxRangeKm) {
-        result.push(tid);
+      const d = distToBoxKm(lat, lon, p.lat, p.lat + 1, p.lon, p.lon + 1);
+      if (d <= maxRangeKm) {
+        result.push({ id: tid, lod: d <= 95 ? 'near' : 'far', distKm: d });
       }
     }
+    result.sort((a, b) => a.distKm - b.distKm);
     return result;
   }
 
@@ -760,8 +928,8 @@ export class OfflineDatastore {
     return (await idbGet(this.db, 'dem', tileId)) || null;
   }
 
-  // Returns cached feature pack buffers whose bbox intersects observer's 100 km horizon window
-  async getCachedPeaksBuffersNear(lat, lon, maxRangeKm = 100) {
+  // Returns cached feature pack buffers whose bbox intersects observer's 305 km sightline window
+  async getCachedPeaksBuffersNear(lat, lon, maxRangeKm = 305) {
     if (!this.db) return [];
     const peakKeys = new Set(await idbKeys(this.db, 'peaks'));
     const buffers = [];

@@ -5,8 +5,9 @@ import { getCelestialPositions } from './celestial.js';
 import { PacksPageController } from './packs-ui.js';
 
 const M_PER_MILE = 1609.344;
-const DIST_CYCLE_KM = [null, 5, 10, 20, 40, 95];
-const DIST_CYCLE_MI = [null, 3, 6, 12, 25, 59];
+const MAX_RANGE_M = 300000;
+const DIST_CYCLE_KM = [null, 10, 25, 50, 100, 200, 300];
+const DIST_CYCLE_MI = [null, 5, 15, 30, 60, 120, 186];
 const MIN_DIST_STEPS_M = [0, 50, 100, 250, 500, 1000, 2000, 5000, 10000];
 
 const SETTINGS_KEY = 'peakmatcher-settings-v3';
@@ -57,7 +58,7 @@ function loadSettings() {
       showHidden: Boolean(parsed.showHidden),
       autoRange: typeof parsed.autoRange === 'boolean' ? parsed.autoRange : true,
       minDistM: typeof parsed.minDistM === 'number' ? Math.max(0, Math.min(10000, parsed.minDistM)) : 0,
-      maxDistM: typeof parsed.maxDistM === 'number' ? Math.max(1000, Math.min(95000, parsed.maxDistM)) : 22000,
+      maxDistM: typeof parsed.maxDistM === 'number' ? Math.max(1000, Math.min(MAX_RANGE_M, parsed.maxDistM)) : 22000,
       fovDeg,
       calibrationOffsetDeg:
         typeof parsed.calibrationOffsetDeg === 'number'
@@ -328,7 +329,7 @@ function updateDistanceUi() {
   const isMi = state.distUnit === 'mi';
   const unitFactor = isMi ? M_PER_MILE : 1000;
   const suffix = isMi ? 'mi' : 'km';
-  const maxUnitVal = isMi ? 59 : 95;
+  const maxUnitVal = isMi ? 186 : 300;
   const minUnitVal = isMi ? 1 : 2;
   const val = Math.max(minUnitVal, Math.min(maxUnitVal, Math.round(state.maxDistM / unitFactor)));
 
@@ -348,8 +349,13 @@ function updateDistanceUi() {
     : formatDistance(state.minDistM, state.distUnit);
 
   if (state.lastCompute) {
+    const seaVal = ((state.lastCompute.seaHorizonM || state.lastCompute.autoMaxDistM) / unitFactor).toFixed(1);
     const autoVal = (state.lastCompute.autoMaxDistM / unitFactor).toFixed(1);
-    distHint.textContent = `Clear-air horizon from ${state.lastCompute.obsEle}m ASL ≈ ${autoVal} ${suffix}`;
+    const fp = state.lastCompute.farthestVisiblePeak;
+    distHint.textContent =
+      fp && state.lastCompute.autoMaxDistM > (state.lastCompute.seaHorizonM || 0) * 1.15
+        ? `Sea horizon (${state.lastCompute.obsEle}m): ${seaVal} ${suffix} · Tall peaks to ${autoVal} ${suffix} (${fp.name} ${fp.ele}m)`
+        : `Clear-air horizon from ${state.lastCompute.obsEle}m ASL ≈ ${autoVal} ${suffix}`;
   }
 }
 
@@ -659,7 +665,7 @@ async function syncWorkerPeaksForCurrentLocation(force = false) {
         );
   if (!force && movedKm < 20) return;
 
-  const buffers = await datastore.getCachedPeaksBuffersNear(state.lat, state.lon, 105);
+  const buffers = await datastore.getCachedPeaksBuffersNear(state.lat, state.lon, 305);
   const copies = buffers.map((b) => b.slice(0));
   await callWorker({ type: 'loadPeaksPacks', buffers: copies }, copies);
   lastLoadedPeaksLat = state.lat;
@@ -676,18 +682,18 @@ async function recomputeHorizon() {
     await syncWorkerPeaksForCurrentLocation(false);
     if (myNonce !== computeNonce) return;
 
-    const tileIds = await datastore.getCachedRelevantTileIds(state.lat, state.lon, 95);
-    await callWorker({ type: 'evictTilesExcept', tileIds });
+    const tileRequests = await datastore.getCachedRelevantTileRequests(state.lat, state.lon, 300);
+    await callWorker({ type: 'evictTilesExcept', tileIds: tileRequests.map((r) => r.id) });
     if (myNonce !== computeNonce) return;
 
-    if (tileIds.length > 0) {
-      const { missing } = await callWorker({ type: 'hasTiles', tileIds });
-      for (const tileId of missing) {
-        const gzBuf = await datastore.getCachedDemTileGzBuffer(tileId);
+    if (tileRequests.length > 0) {
+      const { missing } = await callWorker({ type: 'hasTiles', tileRequests });
+      for (const req of missing) {
+        const gzBuf = await datastore.getCachedDemTileGzBuffer(req.id);
         if (!gzBuf) continue;
-        showToast(`Loading offline DEM ${tileId}…`, true);
+        showToast(`Loading offline DEM ${req.id}…`, true);
         const copy = gzBuf.slice(0);
-        await callWorker({ type: 'loadTile', tileId, gzBuffer: copy }, [copy]);
+        await callWorker({ type: 'loadTile', tileId: req.id, lod: req.lod, gzBuffer: copy }, [copy]);
         if (myNonce !== computeNonce) return;
       }
     }
@@ -966,7 +972,8 @@ async function maybeShowStartupSuggestion() {
   }
 
   const inst = await datastore.getInstalledState();
-  const plan = datastore.getRadiusPlan(state.lat, state.lon, 50, inst);
+  const plan = datastore.getRadiusPlan(state.lat, state.lon, 50, inst, true);
+  const corePlan = datastore.getRadiusPlan(state.lat, state.lon, 50, inst, false);
   const net = getNetworkInfo();
   const isMi = state.distUnit === 'mi';
   const distStr = isMi ? '50 miles' : '80 km';
@@ -979,15 +986,14 @@ async function maybeShowStartupSuggestion() {
   if (!plan.inSupportedRegion) {
     showDownloadConfirm({
       title: 'Choose Offline Maps',
-      body: `No offline terrain is downloaded yet. Browse our UK, Ireland, India, and US packs to download maps for your trip (${net.label}).`,
-      confirmLabel: 'Browse Countries & Regions',
+      body: `No offline terrain is downloaded yet. Browse our global catalog to download offline maps for your trip (${net.label}).`,
+      confirmLabel: 'Browse Worldwide Regions',
       cancelLabel: 'Later',
       onConfirm: () => packsPage.open('browse'),
     });
     return;
   }
 
-  const topPack = plan.suggestedPacks[0] || null;
   const packListHtml = plan.suggestedPacks
     .slice(0, 3)
     .map(
@@ -1000,38 +1006,47 @@ async function maybeShowStartupSuggestion() {
     ? `⚠ You are on ${net.label} — check sizes before downloading.`
     : `Connected via ${net.label}. Once downloaded, maps work 100% offline.`;
 
-  const extraHtml =
-    `<div><strong>Suggested for ${distStr} travel radius</strong> (${plan.totalTileCount} terrain tiles · ${formatBytesMb(plan.missingBytes)}):</div>` +
-    `<div style="margin-top:4px">${packListHtml || 'Local 30m terrain & named peaks'}</div>`;
+  const reachStr = isMi
+    ? `${Math.round(plan.haloMaxReachKm / 1.609344)} mi`
+    : `${plan.haloMaxReachKm} km`;
+  const haloLine =
+    plan.haloTileCount > 0
+      ? `<div style="margin-top:4px;font-size:11px;color:var(--ink-muted)">Includes +${plan.haloTileCount} surrounding horizon tiles (sees peaks up to ${plan.haloTallestPeakM.toLocaleString()}m out to ${reachStr})</div>`
+      : '';
 
-  const offerTopPackAlt =
-    topPack && topPack.missingBytes > 0 && Math.abs(topPack.missingBytes - plan.missingBytes) > 1024 * 1024;
+  const extraHtml =
+    `<div><strong>Suggested for ${distStr} travel + horizon view</strong> (${plan.totalTileCount} tiles · ${formatBytesMb(plan.missingBytes)}):</div>` +
+    `<div style="margin-top:4px">${packListHtml || 'Local 30m terrain & named peaks'}</div>` +
+    haloLine;
+
+  const offerCoreAlt =
+    corePlan.missingBytes > 0 && plan.missingBytes - corePlan.missingBytes > 5 * 1024 * 1024;
 
   showDownloadConfirm({
     title: `Suggested Offline Maps (${distStr})`,
-    body: `Based on your location (${state.locationName}), here are the offline terrain & peak packs covering a ${distStr} travel distance. ${netNote}`,
+    body: `Based on your location (${state.locationName}), here are the offline terrain & peak packs covering a ${distStr} travel radius and surrounding skyline. ${netNote}`,
     extraHtml,
-    confirmLabel: `Download ${distStr} Area (${formatBytesMb(plan.missingBytes)})`,
-    altLabel: offerTopPackAlt
-      ? `Download ${topPack.name} (${formatBytesMb(topPack.missingBytes)})`
+    confirmLabel: `Download ${distStr} + Horizon (${formatBytesMb(plan.missingBytes)})`,
+    altLabel: offerCoreAlt
+      ? `Core ${distStr} Only (${formatBytesMb(corePlan.missingBytes)})`
       : null,
-    browseLabel: 'Browse All Regions / Change Radius…',
+    browseLabel: 'Browse Worldwide / Change Radius…',
     cancelLabel: net.isCellular ? 'Wait for Wi-Fi' : 'Later',
     onConfirm: async () => {
       await packsPage.open('near');
       packsPage._runDownload({
-        label: `${distStr} Around Current Location`,
+        label: `${distStr} + Horizon View`,
         tileIds: plan.tileIds,
         leafPacks: plan.leafPacks,
       });
     },
-    onAlt: offerTopPackAlt
+    onAlt: offerCoreAlt
       ? async () => {
           await packsPage.open('near');
           packsPage._runDownload({
-            label: topPack.name,
-            tileIds: topPack.node._tileIds,
-            leafPacks: topPack.node._leafPacks,
+            label: `${distStr} Core Area`,
+            tileIds: corePlan.tileIds,
+            leafPacks: corePlan.leafPacks,
           });
         }
       : null,
@@ -1063,7 +1078,7 @@ async function refreshDatastoreUi() {
         ? `<br><strong style="color:var(--pin)">${sum.outdatedLeafCount} pack update${sum.outdatedLeafCount === 1 ? '' : 's'} available (${formatBytesMb(sum.updateBytes)})</strong>`
         : '';
     datastoreInfo.innerHTML =
-      `<strong>${statusText}</strong><br>UK, Ireland, India &amp; US available · Search, browse, or download by radius.${updNote}`;
+      `<strong>${statusText}</strong><br>Worldwide offline maps · Search any country, state, county, city, or peak.${updNote}`;
 
     if (sum.outdatedLeafCount > 0) {
       settingsUpdatesBadge.textContent = `${sum.outdatedLeafCount} Update${sum.outdatedLeafCount === 1 ? '' : 's'}`;
@@ -1100,7 +1115,7 @@ distBtn.addEventListener('click', () => {
     showToast(`Auto range from ${state.lastCompute?.obsEle ?? 0}m height (${formatDistance(state.maxDistM, state.distUnit)})`);
   } else {
     state.autoRange = false;
-    state.maxDistM = Math.min(95000, Math.round(next * factor));
+    state.maxDistM = Math.min(MAX_RANGE_M, Math.round(next * factor));
     showToast(`Max distance: ${next} ${suffix}`);
   }
   saveSettings();
@@ -1113,7 +1128,7 @@ minDistSlider.addEventListener('input', () => {
   state.minDistM = MIN_DIST_STEPS_M[idx];
   if (state.maxDistM <= state.minDistM + 500) {
     state.autoRange = false;
-    state.maxDistM = Math.min(95000, state.minDistM + 2000);
+    state.maxDistM = Math.min(MAX_RANGE_M, state.minDistM + 2000);
   }
   saveSettings();
   updateDistanceUi();
@@ -1123,7 +1138,7 @@ minDistSlider.addEventListener('input', () => {
 distSlider.addEventListener('input', () => {
   state.autoRange = false;
   const factor = state.distUnit === 'mi' ? M_PER_MILE : 1000;
-  state.maxDistM = Math.max(state.minDistM + 500, Math.min(95000, Math.round(Number(distSlider.value) * factor)));
+  state.maxDistM = Math.max(state.minDistM + 500, Math.min(MAX_RANGE_M, Math.round(Number(distSlider.value) * factor)));
   saveSettings();
   updateDistanceUi();
   updateLocationHud();
@@ -1337,15 +1352,16 @@ function renderSearchList() {
       return a.distM - b.distM;
     });
     const shown = matches.slice(0, 40);
+    const maxLbl = state.distUnit === 'mi' ? '186 mi' : '300 km';
     searchStatus.textContent =
       matches.length > 40
-        ? `Showing 40 of ${matches.length} matches (within 95 km)`
-        : `${matches.length} match${matches.length === 1 ? '' : 'es'} within 95 km`;
+        ? `Showing 40 of ${matches.length} matches (within ${maxLbl})`
+        : `${matches.length} match${matches.length === 1 ? '' : 'es'} within ${maxLbl}`;
     items = shown.map((live) => ({ pin: pinnedMap.get(featurePinId(live)) || null, live }));
     if (items.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'search-empty';
-      empty.textContent = `No features matching "${searchInput.value.trim()}" within 95 km of this location.`;
+      empty.textContent = `No features matching "${searchInput.value.trim()}" within ${maxLbl} of this location.`;
       searchList.appendChild(empty);
       return;
     }
@@ -1380,8 +1396,9 @@ function renderSearchList() {
       meta.textContent = `${typeLabel} · ${elePart}${distStr} · ${String(brg).padStart(3, '0')}° ${formatCardinal(brg)}${tag}`;
       mainBtn.addEventListener('click', () => jumpToFeature(live));
     } else {
-      meta.textContent = `${target.lat?.toFixed(4)}, ${target.lon?.toFixed(4)} · >95 km from current spot`;
-      mainBtn.addEventListener('click', () => showToast(`${target.name} is outside 95 km of current location`));
+      const maxLbl = state.distUnit === 'mi' ? '186 mi' : '300 km';
+      meta.textContent = `${target.lat?.toFixed(4)}, ${target.lon?.toFixed(4)} · >${maxLbl} from current spot`;
+      mainBtn.addEventListener('click', () => showToast(`${target.name} is outside ${maxLbl} of current location`));
     }
     mainBtn.appendChild(meta);
     row.appendChild(mainBtn);

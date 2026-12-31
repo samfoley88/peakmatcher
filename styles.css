@@ -1130,6 +1130,26 @@ html, body {
   border-color: var(--ink);
 }
 
+.halo-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.halo-toggle-row input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
 .pack-card {
   background: var(--surface-solid);
 }

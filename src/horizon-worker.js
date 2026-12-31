@@ -8,12 +8,12 @@ const REFRACTION_K = 0.13;
 const R_EFF = R_EARTH / (1.0 - REFRACTION_K); // ~7,322,989 m
 
 const NUM_RAYS = 1440; // 0.25° angular resolution across full 360°
-// 9 fine depth bands (from 25m ultra-close features out to 95 km horizons)
-const BAND_LIMITS_M = [300, 800, 1800, 3500, 7000, 14000, 28000, 55000, 95000];
+// 11 fine depth bands (from 25m ultra-close headlands out to 300 km / 186 mi tall-mountain horizons)
+const BAND_LIMITS_M = [300, 800, 1800, 3500, 7000, 14000, 28000, 55000, 100000, 175000, 300000];
 const NUM_BANDS = BAND_LIMITS_M.length;
 const MAX_RANGE_M = BAND_LIMITS_M[NUM_BANDS - 1];
 
-// Precompute adaptive radial stepping schedule (20m steps near observer -> 450m at long range)
+// Precompute adaptive radial stepping schedule (20m near observer -> 1100m past 175 km)
 const STEP_DISTS = [];
 const STEP_BAND = [];
 {
@@ -28,7 +28,9 @@ const STEP_BAND = [];
     else if (d < 6000) d += 75;
     else if (d < 16000) d += 140;
     else if (d < 40000) d += 260;
-    else d += 450;
+    else if (d < 100000) d += 450;
+    else if (d < 175000) d += 750;
+    else d += 1100;
   }
 }
 const NUM_STEPS = STEP_DISTS.length;
@@ -58,7 +60,7 @@ async function gunzipBuffer(buf) {
   return await new Response(stream).arrayBuffer();
 }
 
-function decodePmd1(rawBuf) {
+function decodePmd1(rawBuf, lod = 'near') {
   const dv = new DataView(rawBuf);
   const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
   if (magic !== 'PMD1') throw new Error('Invalid DEM magic: ' + magic);
@@ -72,7 +74,7 @@ function decodePmd1(rawBuf) {
   const flags = dv.getUint32(28, true);
 
   const n = width * height;
-  const out = new Int16Array(n);
+  const full = new Int16Array(n);
   const bytes = new Uint8Array(rawBuf);
 
   if (flags & 1) {
@@ -86,14 +88,30 @@ function decodePmd1(rawBuf) {
         const u = (bytes[hiOff + i] << 8) | bytes[loOff + i];
         const delta = (u >>> 1) ^ -(u & 1);
         prev += delta;
-        out[i] = prev;
+        full[i] = prev;
       }
     }
   } else {
-    out.set(new Int16Array(rawBuf, 32, n));
+    full.set(new Int16Array(rawBuf, 32, n));
   }
 
-  return { width, height, minLat, maxLat, minLon, maxLon, data: out };
+  // Far halo tiles (>95 km) downsample to ~300m (~260 KB RAM) for 300 km views with tiny mobile memory
+  if (lod === 'far' && width > 600) {
+    const stride = 8;
+    const dw = Math.floor((width - 1) / stride) + 1;
+    const dh = Math.floor((height - 1) / stride) + 1;
+    const small = new Int16Array(dw * dh);
+    for (let y = 0; y < dh; y++) {
+      const sy = Math.min(height - 1, y * stride) * width;
+      const dy = y * dw;
+      for (let x = 0; x < dw; x++) {
+        small[dy + x] = full[sy + Math.min(width - 1, x * stride)];
+      }
+    }
+    return { width: dw, height: dh, minLat, maxLat, minLon, maxLon, data: small, lod: 'far' };
+  }
+
+  return { width, height, minLat, maxLat, minLon, maxLon, data: full, lod: 'near' };
 }
 
 // Parse tileId like "N50W005" or "S12E045" -> { minLat, maxLat, minLon, maxLon }
@@ -106,8 +124,10 @@ function parseTileIdBounds(tileId) {
 }
 
 // Decode AWS Open Data Skadi / SRTM .hgt (big-endian Int16, 3601x3601 30m or 1201x1201 90m).
-// Downsamples 3601x3601 -> 1801x1801 (~55m) in RAM so 9 active tiles stay under ~60 MB on mobile phones.
-function decodeHgt(rawBuf, tileId) {
+// Two-tier LOD:
+//  - 'near' (<=95 km): 1801x1801 (~55m, 6.5 MB RAM) for crisp ridges
+//  - 'far'  (95..300 km): 361x361 (~300m, 260 KB RAM) so 30+ far tiles use <8 MB total RAM
+function decodeHgt(rawBuf, tileId, lod = 'near') {
   const { minLat, maxLat, minLon, maxLon } = parseTileIdBounds(tileId);
   const totalSamples = rawBuf.byteLength >>> 1;
   const srcDim = Math.round(Math.sqrt(totalSamples));
@@ -115,8 +135,8 @@ function decodeHgt(rawBuf, tileId) {
     throw new Error(`Unexpected HGT size (${rawBuf.byteLength} bytes) for ${tileId}`);
   }
   const dv = new DataView(rawBuf);
-  const stride = srcDim === 3601 ? 2 : 1;
-  const dstDim = stride === 2 ? 1801 : srcDim;
+  const stride = lod === 'far' ? (srcDim === 3601 ? 10 : 4) : (srcDim === 3601 ? 2 : 1);
+  const dstDim = Math.floor((srcDim - 1) / stride) + 1;
   const out = new Int16Array(dstDim * dstDim);
 
   for (let y = 0; y < dstDim; y++) {
@@ -124,13 +144,14 @@ function decodeHgt(rawBuf, tileId) {
     const dstRow = y * dstDim;
     for (let x = 0; x < dstDim; x++) {
       const val = dv.getInt16((srcRow + x * stride) << 1, false);
-      out[dstRow + x] = val === -32768 ? 0 : val;
+      // Clamp AWS Skadi ocean bathymetry (<0m seafloor) & voids (-32768) to 0m sea level
+      out[dstRow + x] = val < 0 ? 0 : val;
     }
   }
-  return { width: dstDim, height: dstDim, minLat, maxLat, minLon, maxLon, data: out };
+  return { width: dstDim, height: dstDim, minLat, maxLat, minLon, maxLon, data: out, lod };
 }
 
-function decodeDemTile(rawBuf, tileId) {
+function decodeDemTile(rawBuf, tileId, lod = 'near') {
   if (rawBuf.byteLength >= 32) {
     const dv = new DataView(rawBuf);
     if (
@@ -139,10 +160,10 @@ function decodeDemTile(rawBuf, tileId) {
       dv.getUint8(2) === 0x44 && // 'D'
       dv.getUint8(3) === 0x31    // '1'
     ) {
-      return decodePmd1(rawBuf);
+      return decodePmd1(rawBuf, lod);
     }
   }
-  return decodeHgt(rawBuf, tileId);
+  return decodeHgt(rawBuf, tileId, lod);
 }
 
 let activeTileGrid = new Map();
@@ -231,11 +252,17 @@ function distanceAndBearing(lat1Rad, lon1Rad, sinLat1, cosLat1, lat2Deg, lon2Deg
   return { distM, azDeg };
 }
 
-// Theoretical sea-horizon distance in meters from observer elevation (includes atmospheric refraction)
-function calcAutoViewDistanceM(obsEleM) {
+// Theoretical sea-level horizon distance in meters from observer elevation (includes refraction)
+function calcSeaHorizonM(obsEleM) {
   const h = Math.max(1.5, obsEleM);
-  const horizonM = Math.sqrt(2.0 * R_EFF * h);
-  return Math.round(Math.max(4000, Math.min(MAX_RANGE_M, horizonM)));
+  return Math.round(Math.max(4000, Math.min(MAX_RANGE_M, Math.sqrt(2.0 * R_EFF * h))));
+}
+
+// Two-height geometric line-of-sight distance between observer (hObs) and elevated peak/mountain (hTarget)
+function calcTwoHeightHorizonM(obsEleM, targetEleM) {
+  const d1 = Math.sqrt(2.0 * R_EFF * Math.max(1.5, obsEleM));
+  const d2 = Math.sqrt(2.0 * R_EFF * Math.max(0.0, targetEleM));
+  return Math.round(Math.min(MAX_RANGE_M, d1 + d2));
 }
 
 function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
@@ -243,13 +270,29 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
 
   const groundEle = Math.max(0, sampleDem(obsLat, obsLon));
   const obsEle = groundEle + eyeHeightM;
-  const autoMaxDistM = calcAutoViewDistanceM(obsEle);
+  const seaHorizonM = calcSeaHorizonM(obsEle);
   const inCoverage = hasDemCoverage(obsLat, obsLon);
 
   const lat0 = obsLat * DEG;
   const lon0 = obsLon * DEG;
   const sinLat0 = Math.sin(lat0);
   const cosLat0 = Math.cos(lat0);
+
+  // Determine active raymarch limit from farthest loaded DEM tile so we never waste cycles beyond cached coverage
+  let maxLoadedDistM = 45000;
+  for (const tile of activeTileGrid.values()) {
+    const corners = [
+      [tile.minLat, tile.minLon],
+      [tile.minLat, tile.maxLon],
+      [tile.maxLat, tile.minLon],
+      [tile.maxLat, tile.maxLon],
+    ];
+    for (let i = 0; i < 4; i++) {
+      const { distM } = distanceAndBearing(lat0, lon0, sinLat0, cosLat0, corners[i][0], corners[i][1]);
+      if (distM > maxLoadedDistM) maxLoadedDistM = distM;
+    }
+  }
+  const activeRayMaxM = Math.min(MAX_RANGE_M, Math.max(45000, maxLoadedDistM + 5000));
 
   const bands = [];
   const bandDists = [];
@@ -263,7 +306,8 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
   const skylineDist = new Float32Array(NUM_RAYS);
   skylineAngle.fill(-1.5);
 
-  // 1. Cast 360° spherical rays into 9 distance bands, recording crest angle + exact distance
+  // 1. Cast 360° spherical rays into 11 distance bands (up to 300 km), recording crest angle + exact distance
+  let farthestSkylineDistM = 0;
   for (let r = 0; r < NUM_RAYS; r++) {
     const azRad = (r * (360.0 / NUM_RAYS)) * DEG;
     const sinAz = Math.sin(azRad);
@@ -273,6 +317,9 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
     let maxSkyD = 0;
 
     for (let s = 0; s < NUM_STEPS; s++) {
+      const dist = STEP_DIST_F32[s];
+      if (dist > activeRayMaxM) break;
+
       const cosAng = STEP_COS_ANG[s];
       const sinAng = STEP_SIN_ANG[s];
 
@@ -281,7 +328,6 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
       const lon = lon0 + Math.atan2(sinAz * sinAng * cosLat0, cosAng - sinLat0 * sinLat);
 
       const elev = sampleDem(lat * RAD, lon * RAD);
-      const dist = STEP_DIST_F32[s];
       const angle = Math.atan2(elev - obsEle - STEP_CURV_DROP[s], dist);
 
       const b = STEP_BAND_U8[s];
@@ -299,6 +345,9 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
 
     skylineAngle[r] = maxSky;
     skylineDist[r] = maxSkyD;
+    if (maxSky > -0.025 && maxSkyD > farthestSkylineDistM) {
+      farthestSkylineDistM = maxSkyD;
+    }
   }
 
   // 2. Test feature visibility & line-of-sight occlusion across all categories
@@ -394,6 +443,7 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
       const skyA = skylineAngle[rayIdx];
       const onSkyline = !occluded && peakAngle >= skyA - 0.0045;
       const displayAngle = (onSkyline && pCat <= 3) ? Math.max(peakAngle, skyA) : peakAngle;
+      const clearHorizonM = calcTwoHeightHorizonM(obsEle, effEle);
 
       visiblePeaks.push({
         name: pName,
@@ -401,6 +451,7 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
         lon: pLon,
         ele: Math.round(effEle),
         distM: Math.round(distM),
+        clearHorizonM,
         azDeg,
         angleRad: displayAngle,
         cat: pCat,
@@ -412,6 +463,27 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
     }
   }
 
+  // Compute dynamic Auto view distance accounting for tall visible mountains (not just 0m sea horizon!)
+  let farthestVisibleMountainM = 0;
+  let farthestVisiblePeak = null;
+  for (let i = 0; i < visiblePeaks.length; i++) {
+    const p = visiblePeaks[i];
+    if (p.occluded) continue;
+    // Allow tall mountains / skyline peaks out to their true two-height clear-air horizon
+    if (p.distM <= p.clearHorizonM && (p.ele >= 350 || p.onSkyline)) {
+      if (p.distM > farthestVisibleMountainM) {
+        farthestVisibleMountainM = p.distM;
+        farthestVisiblePeak = { name: p.name, ele: p.ele, distM: p.distM };
+      }
+    }
+  }
+  const autoMaxDistM = Math.round(
+    Math.max(
+      seaHorizonM,
+      Math.min(MAX_RANGE_M, Math.max(farthestSkylineDistM, farthestVisibleMountainM) * 1.05)
+    )
+  );
+
   const elapsedMs = Math.round(performance.now() - t0);
 
   return {
@@ -419,7 +491,9 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
     obsLon,
     groundEle: Math.round(groundEle),
     obsEle: Math.round(obsEle),
+    seaHorizonM,
     autoMaxDistM,
+    farthestVisiblePeak,
     inCoverage,
     numRays: NUM_RAYS,
     bandLimitsM: BAND_LIMITS_M,
@@ -472,9 +546,11 @@ self.onmessage = async (e) => {
     }
 
     if (msg.type === 'loadTile') {
-      if (!demCache.has(msg.tileId) && msg.gzBuffer) {
+      const wantLod = msg.lod === 'far' ? 'far' : 'near';
+      const existing = demCache.get(msg.tileId);
+      if ((!existing || (existing.lod === 'far' && wantLod === 'near')) && msg.gzBuffer) {
         const raw = await gunzipBuffer(msg.gzBuffer);
-        const grid = decodeDemTile(raw, msg.tileId);
+        const grid = decodeDemTile(raw, msg.tileId, wantLod);
         demCache.set(msg.tileId, grid);
         rebuildActiveTileGrid();
       }
@@ -497,7 +573,15 @@ self.onmessage = async (e) => {
     }
 
     if (msg.type === 'hasTiles') {
-      const missing = (msg.tileIds || []).filter((id) => !demCache.has(id));
+      const reqs = msg.tileRequests || (msg.tileIds || []).map((id) => ({ id, lod: 'near' }));
+      const missing = [];
+      for (let i = 0; i < reqs.length; i++) {
+        const r = reqs[i];
+        const ex = demCache.get(r.id);
+        if (!ex || (ex.lod === 'far' && r.lod === 'near')) {
+          missing.push(r);
+        }
+      }
       self.postMessage({ id: msg.id, ok: true, missing });
       return;
     }

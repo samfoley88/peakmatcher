@@ -29,6 +29,7 @@ export class PacksPageController {
     this.activeTab = 'near'; // 'near' | 'browse' | 'downloaded'
     this.browseStack = []; // array of node IDs from root down
     this.radiusMiles = 50;
+    this.includeHorizonHalo = true;
     this.isDownloading = false;
     this.abortCtrl = null;
     this.installedState = null;
@@ -329,7 +330,7 @@ export class PacksPageController {
     if (results.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'search-empty';
-      empty.textContent = `No countries, states, regions, cities, or peaks matching "${q}" in the UK, Ireland, India, or US catalog.`;
+      empty.textContent = `No countries, states, counties, regions, cities, or peaks matching "${q}" in the global catalog.`;
       this.contentEl.appendChild(empty);
       return;
     }
@@ -346,7 +347,8 @@ export class PacksPageController {
       appState.lat,
       appState.lon,
       this.radiusMiles,
-      this.installedState
+      this.installedState,
+      this.includeHorizonHalo
     );
 
     this.contentEl.innerHTML = '';
@@ -381,19 +383,43 @@ export class PacksPageController {
     }
     radiusCard.appendChild(pillsRow);
 
+    // Tall-mountain & cross-border outward horizon sightline buffer toggle
+    const haloToggleRow = document.createElement('label');
+    haloToggleRow.className = 'halo-toggle-row';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = this.includeHorizonHalo;
+    cb.addEventListener('change', () => {
+      this.includeHorizonHalo = cb.checked;
+      this.renderBody();
+    });
+    const cbText = document.createElement('span');
+    const reachDisplay = isMi
+      ? `${Math.round(plan.haloMaxReachKm / KM_PER_MILE)} mi`
+      : `${plan.haloMaxReachKm} km`;
+    cbText.innerHTML =
+      `<strong>Include surrounding horizon view</strong>` +
+      (plan.haloTileCount > 0
+        ? ` <span class="pack-desc">(+${plan.haloTileCount} sightline tiles, +${formatBytesMb(plan.haloMissingBytes)}, sees peaks up to ${plan.haloTallestPeakM.toLocaleString()}m out to ${reachDisplay})</span>`
+        : ` <span class="pack-desc">(adds tiles &amp; cross-border peaks visible beyond travel zone)</span>`);
+    haloToggleRow.appendChild(cb);
+    haloToggleRow.appendChild(cbText);
+    radiusCard.appendChild(haloToggleRow);
+
     if (!plan.inSupportedRegion) {
       const note = document.createElement('div');
       note.className = 'pack-desc';
       note.style.marginTop = '8px';
       note.textContent =
-        'Your current coordinates are outside the currently generated countries (UK, Ireland, India, US). Use the Browse tab to pick a region.';
+        'No land terrain tiles found at these coordinates (open ocean or polar region). Use Browse to pick a country or region.';
       radiusCard.appendChild(note);
     } else {
       const meta = document.createElement('div');
       meta.className = 'pack-desc';
       meta.style.marginTop = '8px';
       meta.textContent =
-        `${plan.totalTileCount} terrain tile${plan.totalTileCount === 1 ? '' : 's'} (${plan.cachedTileCount} already cached) · ` +
+        `${plan.totalTileCount} terrain tile${plan.totalTileCount === 1 ? '' : 's'} ` +
+        `(${plan.coreTileCount} core${this.includeHorizonHalo && plan.haloTileCount > 0 ? ` + ${plan.haloTileCount} horizon` : ''}, ${plan.cachedTileCount} cached) · ` +
         `${plan.leafPacks.length} feature pack${plan.leafPacks.length === 1 ? '' : 's'} · ` +
         `Total ${formatBytesMb(plan.totalBytes)}`;
       radiusCard.appendChild(meta);
@@ -405,7 +431,7 @@ export class PacksPageController {
       const stSpan = document.createElement('span');
       stSpan.className = `pack-status${plan.ready ? ' ok' : ''}`;
       stSpan.textContent = plan.ready
-        ? `Ready offline (${distDisplay})`
+        ? `Ready offline (${distDisplay}${this.includeHorizonHalo ? ' + horizon' : ''})`
         : plan.missingTileIds.length === 0 && plan.updatePacks.length > 0
           ? `Feature updates available (${formatBytesMb(plan.missingBytes)})`
           : `${formatBytesMb(plan.missingBytes)} needed`;
@@ -421,7 +447,7 @@ export class PacksPageController {
           : `Download ${distDisplay} (${formatBytesMb(plan.missingBytes)})`;
         dlBtn.addEventListener('click', () => {
           this.requestDownload({
-            label: `${distDisplay} Around Current Location`,
+            label: `${distDisplay}${this.includeHorizonHalo ? ' + Horizon View' : ' Core'}`,
             tileIds: plan.tileIds,
             leafPacks: plan.leafPacks,
             bytes: plan.missingBytes,
@@ -469,7 +495,7 @@ export class PacksPageController {
     const rootCrumb = document.createElement('button');
     rootCrumb.type = 'button';
     rootCrumb.className = `crumb-btn${!currentNode ? ' active' : ''}`;
-    rootCrumb.textContent = 'All Countries';
+    rootCrumb.textContent = 'World';
     rootCrumb.addEventListener('click', () => {
       this.browseStack = [];
       this.renderBody();
@@ -507,14 +533,16 @@ export class PacksPageController {
       const subHdr = document.createElement('div');
       subHdr.className = 'packs-section-head';
       subHdr.textContent =
-        currentNode.level === 'country'
-          ? `Regions / States in ${currentNode.name} (${currentNode.children.length})`
-          : `Sub-regions in ${currentNode.name} (${currentNode.children.length})`;
+        currentNode.level === 'continent'
+          ? `Countries in ${currentNode.name} (${currentNode.children.length})`
+          : currentNode.level === 'country'
+            ? `Regions / States in ${currentNode.name} (${currentNode.children.length})`
+            : `Sub-regions in ${currentNode.name} (${currentNode.children.length})`;
       this.contentEl.appendChild(subHdr);
     } else {
       const hdr = document.createElement('div');
       hdr.className = 'packs-section-head';
-      hdr.textContent = 'Select Country, Region, or Sub-region';
+      hdr.textContent = 'Browse Worldwide (Continent › Country › Region › Sub-region)';
       this.contentEl.appendChild(hdr);
     }
 
@@ -673,6 +701,43 @@ export class PacksPageController {
       dlBtn.className = 'pack-btn primary';
       dlBtn.textContent = `Download (${formatBytesMb(st.missingBytes)})`;
       dlBtn.addEventListener('click', () => {
+        // For leaf / region downloads (<= 40 tiles), automatically offer the physics sightline halo (including cross-border mountains!)
+        if (this.includeHorizonHalo && st.node._tileIds.length <= 40) {
+          const halo = this.datastore.computeSightlineHalo(st.node._tileIds, st.node._leafPacks, this.installedState);
+          if (halo.haloTileIds.length > 0 && halo.haloMissingBytes > 0) {
+            const fullTileIds = [...new Set([...st.node._tileIds, ...halo.haloTileIds])];
+            const fullPacks = [...st.node._leafPacks, ...halo.haloLeafPacks];
+            const fullMissing = st.missingBytes + halo.haloMissingBytes;
+            const reachKm = halo.maxReachKm;
+            const appState = this.getState();
+            const reachStr = appState.distUnit === 'mi'
+              ? `${Math.round(reachKm / KM_PER_MILE)} mi`
+              : `${reachKm} km`;
+            this.showConfirmModal({
+              title: `Download ${st.name}`,
+              body:
+                `Include surrounding horizon terrain (+${halo.haloTileIds.length} tiles, +${formatBytesMb(halo.haloMissingBytes)}) so distant peaks up to ${halo.tallestPeakM.toLocaleString()}m (out to ${reachStr}) and cross-border skylines are visible from the edges of ${st.name}?`,
+              confirmLabel: `With Horizon View (${formatBytesMb(fullMissing)})`,
+              altLabel: `Core Area Only (${formatBytesMb(st.missingBytes)})`,
+              cancelLabel: 'Cancel',
+              onConfirm: () =>
+                this.requestDownload({
+                  label: `${st.name} + Horizon View`,
+                  tileIds: fullTileIds,
+                  leafPacks: fullPacks,
+                  bytes: fullMissing,
+                }),
+              onAlt: () =>
+                this.requestDownload({
+                  label: st.name,
+                  tileIds: st.node._tileIds,
+                  leafPacks: st.node._leafPacks,
+                  bytes: st.missingBytes,
+                }),
+            });
+            return;
+          }
+        }
         this.requestDownload({
           label: st.name,
           tileIds: st.node._tileIds,
