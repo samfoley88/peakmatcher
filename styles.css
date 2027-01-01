@@ -131,6 +131,31 @@ html, body {
   justify-content: center;
 }
 
+@media (max-width: 420px) {
+  .hud-top {
+    left: 8px;
+    right: 8px;
+    gap: 4px;
+  }
+  .hud-group {
+    gap: 4px;
+  }
+  .pill {
+    height: 34px;
+    padding: 0 9px;
+    font-size: 12.5px;
+    gap: 5px;
+  }
+  .pill.icon-only {
+    width: 32px;
+  }
+  .bearing-badge {
+    min-width: 82px;
+    font-size: 12.5px;
+    padding: 0 8px;
+  }
+}
+
 .dot {
   width: 7px;
   height: 7px;
@@ -891,6 +916,27 @@ html, body {
 
 .modal-extra.hidden {
   display: none;
+}
+
+.about-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.about-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  flex-shrink: 0;
+}
+
+.about-body {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  margin-bottom: 16px;
 }
 
 /* Inline update badge inside Settings button */

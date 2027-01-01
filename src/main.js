@@ -15,6 +15,7 @@ const SETTINGS_KEY = 'peakmatcher-settings-v3';
 const LEGACY_KEYS = ['peakmatcher-settings-v2', 'peakmatcher-settings-v1'];
 const PINS_KEY = 'peakmatcher-pins-v1';
 const LAST_GPS_KEY = 'peakmatcher-last-gps-v1';
+const ABOUT_SEEN_KEY = 'peakmatcher-about-seen-v1';
 
 // Fallback starting point before first-ever GPS lock completes (Plymouth Sound)
 const FALLBACK_COORDS = { lat: 50.3646, lon: -4.1422, name: 'Waiting for GPS…' };
@@ -175,6 +176,7 @@ const gpsBtn = document.getElementById('gps-btn');
 const searchBtn = document.getElementById('search-btn');
 const reliefBtn = document.getElementById('relief-btn');
 const themeBtn = document.getElementById('theme-btn');
+const aboutBtn = document.getElementById('about-btn');
 const locSummary = document.getElementById('location-summary');
 const locDot = document.getElementById('loc-dot');
 const locTitle = document.getElementById('loc-title');
@@ -234,6 +236,7 @@ const calVal = document.getElementById('cal-val');
 const eyeSlider = document.getElementById('eye-slider');
 const eyeVal = document.getElementById('eye-val');
 const resetSettingsBtn = document.getElementById('reset-settings-btn');
+const sheetAboutBtn = document.getElementById('sheet-about-btn');
 const installAppBtn = document.getElementById('install-app-btn');
 const netBadge = document.getElementById('net-badge');
 const storageBadge = document.getElementById('storage-badge');
@@ -250,6 +253,10 @@ const dlConfirmBtn = document.getElementById('dl-confirm-btn');
 const dlAltBtn = document.getElementById('dl-alt-btn');
 const dlBrowseBtn = document.getElementById('dl-browse-btn');
 const dlCancelBtn = document.getElementById('dl-cancel-btn');
+
+// Quick Intro / About modal
+const aboutModal = document.getElementById('about-modal');
+const aboutCloseBtn = document.getElementById('about-close-btn');
 
 // Core modules
 const datastore = new OfflineDatastore();
@@ -764,7 +771,7 @@ async function recomputeHorizon(suppressSummaryToast = false) {
       const missingTid = tileIdForLatLon(state.lat, state.lon);
       showToast(`Terrain tile ${missingTid} not downloaded yet — tap Download to add this area`);
       // Automatically prompt to download offline maps when landing in an uncached region (manual location or travel!)
-      if (!packsPage.isOpen && !packsPage.isDownloading && downloadModal.classList.contains('hidden')) {
+      if (!packsPage.isOpen && !packsPage.isDownloading && !isAboutOpen() && downloadModal.classList.contains('hidden')) {
         maybePromptAreaDownload(state.locationSource === 'custom');
       }
     } else {
@@ -941,8 +948,61 @@ async function toggleCompass() {
 
 let pendingModal = null;
 let awaitingStartupSuggestion = false;
+let deferredStartupSuggestion = false;
 let startupSuggestionTimer = null;
 let lastAutoPromptTileId = null;
+
+function hasSeenAbout() {
+  try {
+    return localStorage.getItem(ABOUT_SEEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markAboutSeen() {
+  try {
+    localStorage.setItem(ABOUT_SEEN_KEY, '1');
+  } catch { /* ignore */ }
+}
+
+function isAboutOpen() {
+  return !aboutModal.classList.contains('hidden');
+}
+
+function openAboutModal() {
+  aboutModal.classList.remove('hidden');
+}
+
+function closeAboutModal() {
+  markAboutSeen();
+  aboutModal.classList.add('hidden');
+  if (deferredStartupSuggestion) {
+    deferredStartupSuggestion = false;
+    maybeShowStartupSuggestion();
+  } else if (
+    state.lastCompute &&
+    !state.lastCompute.inCoverage &&
+    !packsPage.isOpen &&
+    !packsPage.isDownloading &&
+    downloadModal.classList.contains('hidden')
+  ) {
+    maybePromptAreaDownload(state.locationSource === 'custom');
+  }
+}
+
+aboutBtn.addEventListener('click', openAboutModal);
+sheetAboutBtn.addEventListener('click', () => {
+  closeSheet();
+  openAboutModal();
+});
+aboutCloseBtn.addEventListener('click', closeAboutModal);
+aboutModal.addEventListener('click', (e) => {
+  if (e.target === aboutModal) closeAboutModal();
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isAboutOpen()) closeAboutModal();
+});
 
 function showDownloadConfirm({
   title,
@@ -1131,6 +1191,10 @@ async function promptLocationMapsSuggestion(reason = 'startup') {
 
 async function maybeShowStartupSuggestion() {
   if (!awaitingStartupSuggestion || !datastoreReady || !datastore.catalog) return;
+  if (isAboutOpen()) {
+    deferredStartupSuggestion = true;
+    return;
+  }
   awaitingStartupSuggestion = false;
   if (startupSuggestionTimer) {
     clearTimeout(startupSuggestionTimer);
@@ -1703,6 +1767,11 @@ async function init() {
   lonInput.value = state.lon.toFixed(5);
   updateLocationHud();
   requestAnimationFrame(renderLoop);
+
+  // Auto-show the quick About intro once on a visitor's first visit
+  if (!hasSeenAbout()) {
+    openAboutModal();
+  }
 
   // Default ON at startup: start Compass & GPS location immediately
   startCompass(true);

@@ -32,6 +32,7 @@
         <button id="search-btn" class="pill icon-only" title="Search peaks & manage favourites" aria-label="Search peaks and favourites">⌕</button>
         <button id="relief-btn" class="pill active" title="Toggle relative auto-scaled horizon vs true 1:1 scale">Rel</button>
         <button id="theme-btn" class="pill icon-only" title="Toggle daylight / night theme">◐</button>
+        <button id="about-btn" class="pill icon-only" title="About PeakMatcher" aria-label="About PeakMatcher">?</button>
       </div>
     </header>
 
@@ -172,6 +173,7 @@
         </label>
         <div class="btn-row" style="margin-top:8px">
           <button id="reset-settings-btn" class="btn" type="button">Reset Settings</button>
+          <button id="sheet-about-btn" class="btn" type="button">About</button>
           <button id="install-app-btn" class="btn primary hidden" type="button">Install App</button>
         </div>
 
@@ -261,6 +263,22 @@
           <button id="dl-alt-btn" class="btn hidden" type="button">Smaller Pack</button>
           <button id="dl-browse-btn" class="btn hidden" type="button">Browse All Regions…</button>
           <button id="dl-cancel-btn" class="btn" type="button">Wait for Wi-Fi</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Quick Intro / About Modal (auto-shown once on first visit) -->
+    <div id="about-modal" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="about-modal-title" style="align-items:center;padding:18px;z-index:80">
+      <div class="modal-card about-card">
+        <div class="about-head">
+          <img src="./icons/icon.svg" alt="" class="about-icon" width="28" height="28" />
+          <h3 id="about-modal-title" class="modal-title" style="margin:0">About PeakMatcher</h3>
+        </div>
+        <p class="modal-body about-body">
+          PeakMatcher uses your location, compass, and elevation data to draw the surrounding horizon and identify visible peaks and landmarks. Point your phone or drag to pan (align using the sun or moon), tap markers for details, pin favourites, and download regions to use offline anywhere.
+        </p>
+        <div class="modal-actions">
+          <button id="about-close-btn" class="btn primary" type="button">Got it</button>
         </div>
       </div>
     </div>
