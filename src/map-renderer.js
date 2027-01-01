@@ -11,65 +11,67 @@ const M_PER_MILE = 1609.344;
 
 const MAP_THEMES = {
   light: {
-    bg: '#eceae4',
-    waterFill: 'rgba(186, 212, 232, 0.88)',
-    waterStroke: 'rgba(92, 126, 156, 0.72)',
-    riverGlobal: 'rgba(84, 130, 168, 0.52)',
-    riverLocal: 'rgba(66, 118, 164, 0.84)',
-    riverLabel: '#3b6489',
-    ringStroke: 'rgba(22, 29, 38, 0.16)',
+    bg: '#f0efe9',
+    gridLine: 'rgba(42, 132, 184, 0.17)',
+    waterFill: 'rgba(194, 228, 245, 0.92)',
+    waterStroke: 'rgba(42, 132, 184, 0.85)',
+    riverGlobal: 'rgba(42, 132, 184, 0.58)',
+    riverLocal: 'rgba(30, 122, 178, 0.92)',
+    riverLabel: '#1a6899',
+    ringStroke: 'rgba(22, 29, 38, 0.11)',
     ringActive: 'rgba(201, 74, 43, 0.34)',
-    ringText: '#5a6675',
-    fovStart: 'rgba(201, 74, 43, 0.24)',
-    fovEnd: 'rgba(201, 74, 43, 0.03)',
-    fovEdge: 'rgba(201, 74, 43, 0.45)',
+    ringText: '#626f7e',
+    fovStart: 'rgba(201, 74, 43, 0.20)',
+    fovEnd: 'rgba(201, 74, 43, 0.02)',
+    fovEdge: 'rgba(201, 74, 43, 0.44)',
     userDot: '#1f6feb',
-    userRing: 'rgba(31, 111, 235, 0.18)',
+    userRing: 'rgba(31, 111, 235, 0.16)',
     userHalo: '#ffffff',
-    dotPrimary: '#161d26',
-    dotSecondary: '#4c5b6e',
-    dotHidden: 'rgba(22, 29, 38, 0.34)',
-    labelText: '#161d26',
+    dotPrimary: '#1a1f24',
+    dotSecondary: '#4b5563',
+    dotHidden: 'rgba(26, 31, 36, 0.34)',
+    labelText: '#1a1f24',
     labelSub: '#5a6675',
-    labelHalo: 'rgba(247, 246, 242, 0.90)',
+    labelHalo: 'rgba(248, 247, 240, 0.88)',
     accent: '#c94a2b',
     accentSoft: 'rgba(201, 74, 43, 0.22)',
     pin: '#b56800',
     pinSoft: 'rgba(181, 104, 0, 0.22)',
     sun: '#d4820a',
     moon: '#516072',
-    scaleBg: 'rgba(247, 246, 242, 0.82)',
-    scaleInk: '#161d26',
+    scaleBg: 'rgba(248, 247, 240, 0.88)',
+    scaleInk: '#1a1f24',
   },
   dark: {
-    bg: '#0f141a',
-    waterFill: 'rgba(24, 45, 68, 0.90)',
-    waterStroke: 'rgba(84, 126, 166, 0.72)',
-    riverGlobal: 'rgba(92, 146, 196, 0.48)',
-    riverLocal: 'rgba(104, 164, 218, 0.82)',
-    riverLabel: '#7eb2e0',
-    ringStroke: 'rgba(238, 241, 245, 0.15)',
+    bg: '#0e1319',
+    gridLine: 'rgba(84, 160, 212, 0.14)',
+    waterFill: 'rgba(19, 41, 61, 0.92)',
+    waterStroke: 'rgba(76, 148, 196, 0.78)',
+    riverGlobal: 'rgba(76, 148, 196, 0.54)',
+    riverLocal: 'rgba(92, 168, 218, 0.88)',
+    riverLabel: '#78bde8',
+    ringStroke: 'rgba(238, 241, 245, 0.11)',
     ringActive: 'rgba(239, 111, 78, 0.38)',
     ringText: '#8c99a8',
-    fovStart: 'rgba(239, 111, 78, 0.28)',
-    fovEnd: 'rgba(239, 111, 78, 0.04)',
-    fovEdge: 'rgba(239, 111, 78, 0.50)',
+    fovStart: 'rgba(239, 111, 78, 0.24)',
+    fovEnd: 'rgba(239, 111, 78, 0.03)',
+    fovEdge: 'rgba(239, 111, 78, 0.48)',
     userDot: '#58a6ff',
-    userRing: 'rgba(88, 166, 255, 0.22)',
+    userRing: 'rgba(88, 166, 255, 0.20)',
     userHalo: '#11161d',
     dotPrimary: '#eef1f5',
     dotSecondary: '#a0b0c4',
     dotHidden: 'rgba(238, 241, 245, 0.32)',
     labelText: '#eef1f5',
     labelSub: '#95a3b4',
-    labelHalo: 'rgba(17, 22, 29, 0.88)',
+    labelHalo: 'rgba(18, 23, 30, 0.88)',
     accent: '#ef6f4e',
     accentSoft: 'rgba(239, 111, 78, 0.26)',
     pin: '#f2b63d',
     pinSoft: 'rgba(242, 182, 61, 0.25)',
     sun: '#f5b942',
     moon: '#c8d4e3',
-    scaleBg: 'rgba(17, 22, 29, 0.80)',
+    scaleBg: 'rgba(18, 23, 30, 0.85)',
     scaleInk: '#eef1f5',
   },
 };
@@ -380,6 +382,9 @@ export class TopDownMapRenderer {
     // 2. Offline Vector Lakes & Rivers (Global Natural Earth + Auto-cached Local OSM)
     this._renderWaterLayer(ctx, toScreen, { vMinLat, vMaxLat, vMinLon, vMaxLon, mpp, W, H, theme });
 
+    // 2b. Classic Ordnance Survey pale-blue metric/mile square grid lines
+    this._renderOsGrid(ctx, toScreen, { vLat, vLon, mPerDegLat, mPerDegLon, halfDiagM, mpp, distUnit, theme });
+
     // Observer screen coordinates
     const hasObs = typeof obsLat === 'number' && typeof obsLon === 'number';
     const obsPt = hasObs ? toScreen(obsLat, obsLon) : null;
@@ -426,6 +431,43 @@ export class TopDownMapRenderer {
     // 7. Crisp Scale Bar & Contour Key (bottom-left above controls)
     this._renderScaleBar(ctx, { W, H, mpp, distUnit, theme });
 
+    ctx.restore();
+  }
+
+  _renderOsGrid(ctx, toScreen, { vLat, vLon, mPerDegLat, mPerDegLon, halfDiagM, mpp, distUnit, theme }) {
+    const gridM = niceStepMeters(76 * mpp, distUnit);
+    if (gridM / mpp < 36) return;
+    const dLatStep = gridM / mPerDegLat;
+    const dLonStep = gridM / mPerDegLon;
+
+    const minLat = vLat - halfDiagM / mPerDegLat;
+    const maxLat = vLat + halfDiagM / mPerDegLat;
+    const minLon = vLon - halfDiagM / mPerDegLon;
+    const maxLon = vLon + halfDiagM / mPerDegLon;
+
+    const lat0 = Math.floor(minLat / dLatStep) * dLatStep;
+    const lon0 = Math.floor(minLon / dLonStep) * dLonStep;
+
+    ctx.save();
+    ctx.strokeStyle = theme.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+
+    // East-West grid lines
+    for (let la = lat0; la <= maxLat + dLatStep; la += dLatStep) {
+      const a = toScreen(la, minLon - dLonStep);
+      const b = toScreen(la, maxLon + dLonStep);
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+    }
+    // North-South grid lines
+    for (let lo = lon0; lo <= maxLon + dLonStep; lo += dLonStep) {
+      const a = toScreen(minLat - dLatStep, lo);
+      const b = toScreen(maxLat + dLatStep, lo);
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+    }
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -735,11 +777,22 @@ export class TopDownMapRenderer {
         ctx.closePath();
         ctx.stroke();
       } else {
-        ctx.globalAlpha = hasSel ? 0.38 : 0.92;
+        ctx.globalAlpha = hasSel ? 0.38 : 0.94;
         ctx.fillStyle = p.onSkyline ? theme.dotPrimary : theme.dotSecondary;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, p.onSkyline ? 3.4 : 2.5, 0, Math.PI * 2);
-        ctx.fill();
+        if ((p.cat ?? 0) === 0) {
+          // Traditional OS-style small summit triangle
+          const r = p.onSkyline ? 4.3 : 3.4;
+          ctx.beginPath();
+          ctx.moveTo(pt.x, pt.y - r);
+          ctx.lineTo(pt.x + r * 0.92, pt.y + r * 0.72);
+          ctx.lineTo(pt.x - r * 0.92, pt.y + r * 0.72);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, p.onSkyline ? 3.2 : 2.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
       ctx.restore();
 
@@ -751,7 +804,8 @@ export class TopDownMapRenderer {
 
       let box = null;
       if (wantsLabel) {
-        const displayName = isPinned ? `★ ${p.name}` : p.name;
+        const eleTag = (p.cat ?? 0) <= 1 && p.ele > 10 ? ` ${p.ele}m` : '';
+        const displayName = `${isPinned ? '★ ' : ''}${p.name}${eleTag}`;
         ctx.font = isSelected || isPinned
           ? '700 11.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif'
           : '600 10.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';

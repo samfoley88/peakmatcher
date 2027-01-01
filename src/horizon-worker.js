@@ -638,7 +638,7 @@ self.onmessage = async (e) => {
   }
 };
 
-// Renders a minimalist offline shaded-relief + sea + coastline + contour RGBA map directly from cached DEM tiles
+// Renders a classic Ordnance Survey-inspired offline topographic contour + sea/coastline RGBA map from cached DEM tiles
 function renderTopDownReliefMap(centerLat, centerLon, radiusM, sizePx, theme) {
   const t0 = performance.now();
   const S = Math.max(128, Math.min(768, sizePx | 0));
@@ -646,20 +646,20 @@ function renderTopDownReliefMap(centerLat, centerLon, radiusM, sizePx, theme) {
   const mPerDegLat = 111320.0;
   const mPerDegLon = 111320.0 * Math.max(0.15, Math.cos(centerLat * DEG));
   const spanM = R * 2.0;
-  const stepM = spanM / S;
 
-  // Adaptive contour interval for clean readable topography at every zoom
+  // Classic OS-style adaptive contour intervals (index contour every 5th line)
   const contourStep =
-    R <= 5500 ? 25
-      : R <= 16000 ? 50
-      : R <= 48000 ? 100
-      : R <= 130000 ? 250
+    R <= 3500 ? 10
+      : R <= 10000 ? 20
+      : R <= 26000 ? 50
+      : R <= 70000 ? 100
+      : R <= 160000 ? 200
       : 500;
   const majorContourStep = contourStep * 5;
 
-  // Sample (S+1)x(S+1) elevation + coverage grid once so hillshade, coastlines, and contours share lookups
+  // Sample (S+1)x(S+1) elevation + coverage grid
   const gw = S + 1;
-  const elevGrid = new Float32Array(gw * gw);
+  const rawGrid = new Float32Array(gw * gw);
   const covGrid = new Uint8Array(gw * gw);
   let maxLandEle = 100;
 
@@ -674,30 +674,67 @@ function renderTopDownReliefMap(centerLat, centerLon, radiusM, sizePx, theme) {
       if (hasDemCoverage(lat, lon)) {
         covGrid[idx] = 1;
         const e = sampleDem(lat, lon);
-        elevGrid[idx] = e;
+        rawGrid[idx] = e;
         if (e > maxLandEle) maxLandEle = e;
       } else {
         covGrid[idx] = 0;
-        elevGrid[idx] = -1;
+        rawGrid[idx] = -1;
       }
+    }
+  }
+
+  // Light 3x3 Gaussian smooth on land elevation only so radar speckle never creates jagged confetti contours
+  const elevGrid = new Float32Array(gw * gw);
+  for (let y = 0; y < gw; y++) {
+    const row = y * gw;
+    const yUp = y > 0 ? (y - 1) * gw : row;
+    const yDn = y < gw - 1 ? (y + 1) * gw : row;
+    for (let x = 0; x < gw; x++) {
+      const idx = row + x;
+      const e = rawGrid[idx];
+      if (!covGrid[idx] || e <= 0.4) {
+        elevGrid[idx] = e;
+        continue;
+      }
+      const xL = x > 0 ? x - 1 : x;
+      const xR = x < gw - 1 ? x + 1 : x;
+      let sum = e * 4.0;
+      let wSum = 4.0;
+      const add = (nIdx, w) => {
+        if (covGrid[nIdx] && rawGrid[nIdx] > 0.4) {
+          sum += rawGrid[nIdx] * w;
+          wSum += w;
+        }
+      };
+      add(row + xL, 2.0);
+      add(row + xR, 2.0);
+      add(yUp + x, 2.0);
+      add(yDn + x, 2.0);
+      add(yUp + xL, 1.0);
+      add(yUp + xR, 1.0);
+      add(yDn + xL, 1.0);
+      add(yDn + xR, 1.0);
+      elevGrid[idx] = sum / wSum;
     }
   }
 
   const rgba = new Uint8ClampedArray(S * S * 4);
   const dark = theme === 'dark';
 
-  // Palette constants
-  const uncovR = dark ? 15 : 237, uncovG = dark ? 20 : 235, uncovB = dark ? 26 : 229;
-  const seaR = dark ? 21 : 204, seaG = dark ? 36 : 221, seaB = dark ? 52 : 235;
-  const coastR = dark ? 79 : 107, coastG = dark ? 112 : 134, coastB = dark ? 142 : 158;
+  // Traditional Ordnance Survey palette (clean cream paper + warm orange contours + bright cyan sea)
+  const uncovR = dark ? 14 : 240, uncovG = dark ? 19 : 239, uncovB = dark ? 25 : 233;
+  const seaR = dark ? 19 : 199, seaG = dark ? 38 : 230, seaB = dark ? 56 : 245;
+  const coastR = dark ? 76 : 42, coastG = dark ? 148 : 132, coastB = dark ? 196 : 184;
 
-  // Effective vertical exaggeration so gentle coastal hills & giant ranges both pop crisply
-  const zFactor = Math.max(1.2, Math.min(4.8, stepM / 36.0));
-  const inv2Step = 1.0 / Math.max(30.0, stepM);
-  const normMax = Math.max(250, Math.min(4500, maxLandEle));
+  // Minor & index (5x) OS terracotta-orange contour colours
+  const minCR = dark ? 148 : 216, minCG = dark ? 102 : 146, minCB = dark ? 62 : 84;
+  const majCR = dark ? 216 : 184, majCG = dark ? 140 : 94, majCB = dark ? 76 : 34;
 
-  // NW directional sun unit vector (-0.60, +0.60, +0.53)
-  const lx = -0.60, ly = 0.60, lz = 0.53;
+  // Precompute contour band indices for crisp 1px minor & bold index line checks
+  const bandGrid = new Int32Array(gw * gw);
+  for (let i = 0; i < gw * gw; i++) {
+    bandGrid[i] = covGrid[i] && elevGrid[i] > 0.4 ? Math.floor(elevGrid[i] / contourStep) : -1;
+  }
 
   for (let y = 0; y < S; y++) {
     const r0 = y * gw;
@@ -709,8 +746,7 @@ function renderTopDownReliefMap(centerLat, centerLon, radiusM, sizePx, theme) {
       const p = outRow + x * 4;
 
       if (!covGrid[i00]) {
-        // Subtle dotted-grid hint outside downloaded DEM bounds
-        const hatch = ((x + y) & 15) === 0 ? (dark ? 5 : -6) : 0;
+        const hatch = ((x + y) & 15) === 0 ? (dark ? 4 : -5) : 0;
         rgba[p] = uncovR + hatch;
         rgba[p + 1] = uncovG + hatch;
         rgba[p + 2] = uncovB + hatch;
@@ -718,14 +754,13 @@ function renderTopDownReliefMap(centerLat, centerLon, radiusM, sizePx, theme) {
         continue;
       }
 
-      const e = elevGrid[i00];
-      const eR = covGrid[i00 + 1] ? elevGrid[i00 + 1] : e;
-      const eD = covGrid[r1 + x] ? elevGrid[r1 + x] : e;
-
-      if (e <= 0.4) {
-        // Sea / ocean / tidal estuary — check if bordering land for crisp coastline stroke
-        const eL = x > 0 && covGrid[i00 - 1] ? elevGrid[i00 - 1] : e;
-        const eU = y > 0 && covGrid[i00 - gw] ? elevGrid[i00 - gw] : e;
+      const eRaw = rawGrid[i00];
+      if (eRaw <= 0.4) {
+        // Sea / estuary — crisp OS cyan-blue shoreline border where water meets land
+        const eR = covGrid[i00 + 1] ? rawGrid[i00 + 1] : 0;
+        const eD = covGrid[r1 + x] ? rawGrid[r1 + x] : 0;
+        const eL = x > 0 && covGrid[i00 - 1] ? rawGrid[i00 - 1] : 0;
+        const eU = y > 0 && covGrid[i00 - gw] ? rawGrid[i00 - gw] : 0;
         if (eR > 0.4 || eD > 0.4 || eL > 0.4 || eU > 0.4) {
           rgba[p] = coastR;
           rgba[p + 1] = coastG;
@@ -739,48 +774,63 @@ function renderTopDownReliefMap(centerLat, centerLon, radiusM, sizePx, theme) {
         continue;
       }
 
-      // Hillshade from local slope
-      const dzdx = (eR - e) * inv2Step * zFactor;
-      const dzdy = (e - eD) * inv2Step * zFactor; // +y is South, so North slope is (e - eD)
-      const invLen = 1.0 / Math.sqrt(dzdx * dzdx + dzdy * dzdy + 1.0);
-      const shade = (-dzdx * lx - dzdy * ly + lz) * invLen; // ~0.15 .. 1.0
-      const lum = Math.max(0.74, Math.min(1.16, 0.78 + shade * 0.42));
-
-      // Subtle minimalist hypsometric tint from lowland to summit
-      const hFrac = Math.min(1.0, Math.sqrt(e / normMax));
-      let br, bg, bb;
+      // Clean flat OS paper base (very subtle warm upland buff only on high moorland/mountains — no heavy shading)
+      const e = elevGrid[i00];
+      const upland = e > 250 ? Math.min(1.0, (e - 250) / 900.0) : 0.0;
+      let rr, gg, bb;
       if (!dark) {
-        // Warm parchment-sage lowlands -> soft slate-stone uplands -> crisp pale summits
-        br = 236 - hFrac * 24;
-        bg = 237 - hFrac * 26;
-        bb = 228 - hFrac * 18;
+        rr = 248 - upland * 9;
+        gg = 247 - upland * 14;
+        bb = 240 - upland * 22;
       } else {
-        // Deep charcoal lowlands -> cool slate ridges -> silver summits
-        br = 27 + hFrac * 42;
-        bg = 35 + hFrac * 48;
-        bb = 45 + hFrac * 56;
+        rr = 20 + upland * 10;
+        gg = 25 + upland * 10;
+        bb = 32 + upland * 8;
       }
 
-      let rr = br * lum;
-      let gg = bg * lum;
-      let bb2 = bb * lum;
+      // OS Orange-Brown Contours: crisp 1px minor contours + richer 2px-feel index contours every 5th interval
+      const b0 = bandGrid[i00];
+      const bR = bandGrid[i00 + 1];
+      const bD = bandGrid[r1 + x];
+      const bL = x > 0 ? bandGrid[i00 - 1] : b0;
+      const bU = y > 0 ? bandGrid[i00 - gw] : b0;
 
-      // Crisp contour lines (minor + index every 5th interval)
-      const b0 = Math.floor(e / contourStep);
-      const bR = eR > 0.4 ? Math.floor(eR / contourStep) : b0;
-      const bD = eD > 0.4 ? Math.floor(eD / contourStep) : b0;
-      if (b0 !== bR || b0 !== bD) {
-        const hiBand = Math.max(b0, bR, bD);
-        const isMajor = hiBand % 5 === 0;
-        const delta = dark ? (isMajor ? 26 : 12) : (isMajor ? -34 : -15);
-        rr += delta;
-        gg += delta;
-        bb2 += delta;
+      let hitMajor = false;
+      let hitMinor = false;
+
+      if (b0 >= 0) {
+        if (bR >= 0 && bR !== b0) {
+          const hi = bR > b0 ? bR : b0;
+          if (hi % 5 === 0) hitMajor = true;
+          else hitMinor = true;
+        }
+        if (bD >= 0 && bD !== b0) {
+          const hi = bD > b0 ? bD : b0;
+          if (hi % 5 === 0) hitMajor = true;
+          else hitMinor = true;
+        }
+        // Subtle 1px thickening on index contours so every 5th line reads unmistakably bold like OS print
+        if (!hitMajor) {
+          if (bL >= 0 && bL !== b0 && (bL > b0 ? bL : b0) % 5 === 0) hitMajor = true;
+          else if (bU >= 0 && bU !== b0 && (bU > b0 ? bU : b0) % 5 === 0) hitMajor = true;
+        }
+      }
+
+      if (hitMajor) {
+        const a = dark ? 0.84 : 0.88;
+        rr = rr * (1 - a) + majCR * a;
+        gg = gg * (1 - a) + majCG * a;
+        bb = bb * (1 - a) + majCB * a;
+      } else if (hitMinor) {
+        const a = dark ? 0.56 : 0.64;
+        rr = rr * (1 - a) + minCR * a;
+        gg = gg * (1 - a) + minCG * a;
+        bb = bb * (1 - a) + minCB * a;
       }
 
       rgba[p] = rr < 0 ? 0 : rr > 255 ? 255 : rr | 0;
       rgba[p + 1] = gg < 0 ? 0 : gg > 255 ? 255 : gg | 0;
-      rgba[p + 2] = bb2 < 0 ? 0 : bb2 > 255 ? 255 : bb2 | 0;
+      rgba[p + 2] = bb < 0 ? 0 : bb > 255 ? 255 : bb | 0;
       rgba[p + 3] = 255;
     }
   }
