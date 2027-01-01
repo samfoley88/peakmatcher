@@ -5,12 +5,21 @@
   .\scripts\deploy.ps1 -Message "Tune Plymouth Sound labels"
 #>
 param(
-    [string]$Message = "Update PeakMatcher SPWA"
+    [string]$Message = ""
 )
 
 $ErrorActionPreference = 'Stop'
 $env:PATH = "C:\Users\samfo\.local\tools\mingit\cmd;C:\Users\samfo\.local\tools\gh\bin;$env:PATH"
 $root = Split-Path -Parent $PSScriptRoot
+$msgFile = Join-Path $root '.deploy-msg.txt'
+
+if (-not $Message -and (Test-Path -LiteralPath $msgFile)) {
+    $Message = (Get-Content -LiteralPath $msgFile -Raw).Trim()
+    Remove-Item -LiteralPath $msgFile -Force
+}
+if (-not $Message) {
+    $Message = "Update PeakMatcher SPWA"
+}
 
 Push-Location -LiteralPath $root
 try {

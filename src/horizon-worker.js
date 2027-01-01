@@ -534,7 +534,8 @@ self.onmessage = async (e) => {
         for (let j = 0; j < arr.length; j++) {
           const p = arr[j];
           const name = p.length >= 6 ? p[5] : p[4];
-          const key = `${Math.round(p[0] * 1000)}:${Math.round(p[1] * 1000)}:${name}`;
+          const norm = String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const key = `${Math.round(p[0] * 250)}:${Math.round(p[1] * 250)}:${norm}`;
           if (seen.has(key)) continue;
           seen.add(key);
           merged.push(p);

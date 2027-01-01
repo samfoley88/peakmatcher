@@ -1013,6 +1013,25 @@ export class OfflineDatastore {
     await idbClear(this.db, 'peaks');
     await idbDelete(this.db, 'meta', 'packVersions');
     await idbDelete(this.db, 'meta', 'peaksVersion');
+    await idbDelete(this.db, 'meta', 'osmCells');
+  }
+
+  async hasOsmCell(cellKey, maxAgeDays = 30) {
+    if (!this.db) return false;
+    const cells = (await idbGet(this.db, 'meta', 'osmCells')) || {};
+    const entry = cells[cellKey];
+    if (!entry) return false;
+    const exists = Boolean(await idbGet(this.db, 'peaks', cellKey));
+    if (!exists) return false;
+    return Date.now() - (entry.savedAt || 0) < maxAgeDays * 86400000;
+  }
+
+  async saveOsmCell(cellKey, bbox, count, arrayBuffer) {
+    if (!this.db) return;
+    await idbPut(this.db, 'peaks', cellKey, arrayBuffer);
+    const cells = (await idbGet(this.db, 'meta', 'osmCells')) || {};
+    cells[cellKey] = { bbox, count, savedAt: Date.now() };
+    await idbPut(this.db, 'meta', 'osmCells', cells);
   }
 
   // Returns ONLY cached DEM tile requests within observer's 300 km sightline range,
@@ -1038,12 +1057,25 @@ export class OfflineDatastore {
     return (await idbGet(this.db, 'dem', tileId)) || null;
   }
 
-  // Returns cached feature pack buffers whose bbox intersects observer's 305 km sightline window
+  // Returns cached feature pack buffers (local OSM enrichment first, then regional packs)
+  // whose bbox intersects observer's 305 km sightline window
   async getCachedPeaksBuffersNear(lat, lon, maxRangeKm = 305) {
     if (!this.db) return [];
     const peakKeys = new Set(await idbKeys(this.db, 'peaks'));
     const buffers = [];
 
+    // 1. Local auto-enriched OSM cells first so richer OSM metadata/heights win during dedupe
+    const osmCells = (await idbGet(this.db, 'meta', 'osmCells')) || {};
+    for (const [cellKey, info] of Object.entries(osmCells)) {
+      if (!peakKeys.has(cellKey)) continue;
+      const b = info?.bbox;
+      if (!b || distToBoxKm(lat, lon, b[0], b[2], b[1], b[3]) <= maxRangeKm) {
+        const buf = await idbGet(this.db, 'peaks', cellKey);
+        if (buf) buffers.push(buf);
+      }
+    }
+
+    // 2. Downloaded regional packs
     for (const lp of this.leafPacks) {
       if (!peakKeys.has(lp.id)) continue;
       const b = lp.bbox;

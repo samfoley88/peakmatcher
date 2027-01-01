@@ -352,8 +352,12 @@ namespace PeakMatcherWorld {
                                 else if (fCode == "CLF" || fCode == "BLF" || fCode == "CRAG") sub = "cliff";
                                 else if (fCode == "PT") sub = "point";
                                 else sub = "headland";
-                            } else if (fCode == "ISL" || fCode == "ISLS") {
+                            } else if (fCode == "ISL" || fCode == "ISLS" || fCode == "RK" || fCode == "RKS") {
                                 cat = 3;
+                                if (fCode == "RK" || fCode == "RKS") sub = "rock";
+                            } else if (fCode == "BCH" || fCode == "BCHS") {
+                                cat = 5;
+                                sub = "beach";
                             }
                         } else if (fClass == "S") {
                             if (fCode == "LTHSE") { cat = 4; sub = "lighthouse"; }
@@ -371,8 +375,8 @@ namespace PeakMatcherWorld {
                             }
                         } else if (fClass == "P") {
                             int.TryParse(cols[14], out pop);
-                            int minPop = finePopCountries.Contains(cc) ? 2000 : (cc == "US" || cc == "CA" || cc == "AU" ? 12000 : 25000);
-                            if (pop >= minPop || fCode == "PPLC" || fCode == "PPLA") {
+                            int minPop = finePopCountries.Contains(cc) ? 1500 : 5000;
+                            if (pop >= minPop || fCode == "PPLC" || fCode == "PPLA" || fCode == "PPLA2") {
                                 cat = 6;
                                 sub = pop >= 50000 ? "city" : (pop >= 10000 ? "town" : "village");
                             }

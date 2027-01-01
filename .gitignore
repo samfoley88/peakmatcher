@@ -4,3 +4,4 @@ data/_raw_cache/
 .DS_Store
 Thumbs.db
 desktop.ini
+.deploy-msg.txt

@@ -3,6 +3,7 @@ import { CompassController } from './compass.js';
 import { PanoramaRenderer, formatCardinal, formatDistance, CATEGORY_NAMES, featurePinId } from './renderer.js';
 import { getCelestialPositions } from './celestial.js';
 import { PacksPageController } from './packs-ui.js';
+import { fetchLocalOsmPeaks, osmCellForLatLon, isPreEnrichedOsmArea } from './osm-enrich.js';
 
 const M_PER_MILE = 1609.344;
 const MAX_RANGE_M = 300000;
@@ -300,16 +301,23 @@ function updateHudReadouts() {
   bearingText.textContent = `${String(deg).padStart(3, '0')}° ${formatCardinal(deg)}`;
 }
 
-function getVisibleCountInRange() {
-  if (!state.lastCompute?.peaks) return 0;
-  let n = 0;
+function getRangeCounts() {
+  if (!state.lastCompute?.peaks) return { visible: 0, hidden: 0 };
+  let visible = 0;
+  let hidden = 0;
   const arr = state.lastCompute.peaks;
   for (let i = 0; i < arr.length; i++) {
     const p = arr[i];
-    if (p.occluded && !state.showHidden) continue;
-    if (p.distM >= state.minDistM && p.distM <= state.maxDistM) n++;
+    if (p.distM < state.minDistM || p.distM > state.maxDistM) continue;
+    if (p.occluded) hidden++;
+    else visible++;
   }
-  return n;
+  return { visible, hidden };
+}
+
+function getVisibleCountInRange() {
+  const { visible, hidden } = getRangeCounts();
+  return state.showHidden ? visible + hidden : visible;
 }
 
 function nearestMinStepIndex(meters) {
@@ -521,8 +529,13 @@ function updateLocationHud() {
   updateLocationAccuracyFlags();
   locTitle.textContent = state.locationName;
   const elevPart = state.lastCompute ? `${state.lastCompute.obsEle}m` : '…';
-  const countInRange = getVisibleCountInRange();
-  const peakPart = state.lastCompute ? `${countInRange} features` : 'computing…';
+  const { visible, hidden } = getRangeCounts();
+  const countInRange = state.showHidden ? visible + hidden : visible;
+  const peakPart = !state.lastCompute
+    ? 'computing…'
+    : !state.showHidden && visible === 0 && hidden > 0
+      ? `0 visible (${hidden} hidden)`
+      : `${countInRange} features`;
   const nearPart = state.lastCompute?.nearestPeak ? ` · near ${state.lastCompute.nearestPeak.name}` : '';
   locSub.textContent = `${state.lat.toFixed(4)}, ${state.lon.toFixed(4)} · ${elevPart} · ${peakPart}${nearPart}`;
   applyMapsLink(sheetMapsLink, state.lat, state.lon, state.locationName);
@@ -672,7 +685,40 @@ async function syncWorkerPeaksForCurrentLocation(force = false) {
   lastLoadedPeaksLon = state.lon;
 }
 
-async function recomputeHorizon() {
+// Automatic tiny (~5–150 KB) OpenStreetMap enrichment for any 0.5° cell outside pre-baked Devon/SW UK
+const osmInFlight = new Set();
+const osmFailedSession = new Set();
+
+async function maybeAutoFetchOsmForCurrentLocation() {
+  if (!datastoreReady) return;
+  const net = getNetworkInfo();
+  if (!net.online) return;
+  const lat = state.lat;
+  const lon = state.lon;
+  if (isPreEnrichedOsmArea(lat, lon)) return;
+
+  const cell = osmCellForLatLon(lat, lon);
+  if (osmInFlight.has(cell.key) || osmFailedSession.has(cell.key)) return;
+  if (await datastore.hasOsmCell(cell.key, 30)) return;
+
+  osmInFlight.add(cell.key);
+  try {
+    const res = await fetchLocalOsmPeaks(lat, lon);
+    await datastore.saveOsmCell(res.cell.key, res.cell.bbox, res.count, res.buffer);
+    if (res.count > 0 && osmCellForLatLon(state.lat, state.lon).key === cell.key) {
+      await syncWorkerPeaksForCurrentLocation(true);
+      await recomputeHorizon(true);
+      showToast(`Added ${res.count} local OpenStreetMap landmarks offline`);
+    }
+  } catch (err) {
+    console.warn('Local OSM enrichment skipped:', err?.message || err);
+    osmFailedSession.add(cell.key);
+  } finally {
+    osmInFlight.delete(cell.key);
+  }
+}
+
+async function recomputeHorizon(suppressSummaryToast = false) {
   const myNonce = ++computeNonce;
   compass.setLocation(state.lat, state.lon);
   updateLocationHud();
@@ -721,10 +767,22 @@ async function recomputeHorizon() {
       if (!packsPage.isOpen && !packsPage.isDownloading && downloadModal.classList.contains('hidden')) {
         maybePromptAreaDownload(state.locationSource === 'custom');
       }
-    } else if (!(state.locationSource === 'gps' && state.gpsAccuracyM >= 250)) {
-      const visibleInRange = getVisibleCountInRange();
-      const rangeStr = formatDistance(state.maxDistM, state.distUnit);
-      showToast(`${visibleInRange} features within ${rangeStr} (${result.elapsedMs}ms)`);
+    } else {
+      // Auto-enrich local landmarks from OpenStreetMap in the background (~5-150 KB, cached offline)
+      maybeAutoFetchOsmForCurrentLocation();
+
+      if (!suppressSummaryToast && !(state.locationSource === 'gps' && state.gpsAccuracyM >= 250)) {
+        const { visible, hidden } = getRangeCounts();
+        const rangeStr = formatDistance(state.maxDistM, state.distUnit);
+        if (!state.showHidden && visible === 0 && hidden > 0) {
+          showToast(
+            `0 visible within ${rangeStr} (${hidden} hidden behind nearby hills/trees) — try Show hidden or +Eye Height`
+          );
+        } else {
+          const shown = state.showHidden ? visible + hidden : visible;
+          showToast(`${shown} features within ${rangeStr} (${result.elapsedMs}ms)`);
+        }
+      }
     }
   } catch (err) {
     console.error(err);
