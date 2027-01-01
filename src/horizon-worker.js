@@ -56,6 +56,9 @@ async function gunzipBuffer(buf) {
   if (head.length < 2 || head[0] !== 0x1f || head[1] !== 0x8b) {
     return buf;
   }
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('Browser lacks gzip DecompressionStream (update Safari/Chrome or open in main browser)');
+  }
   const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
   return await new Response(stream).arrayBuffer();
 }
@@ -486,6 +489,22 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
 
   const elapsedMs = Math.round(performance.now() - t0);
 
+  let skyMinRad = Infinity;
+  let skyMaxRad = -Infinity;
+  for (let r = 0; r < NUM_RAYS; r++) {
+    const a = skylineAngle[r];
+    if (a > -1.35) {
+      if (a < skyMinRad) skyMinRad = a;
+      if (a > skyMaxRad) skyMaxRad = a;
+    }
+  }
+  const skylineMinDeg = Number.isFinite(skyMinRad) ? Math.round(skyMinRad * RAD * 100) / 100 : null;
+  const skylineMaxDeg = Number.isFinite(skyMaxRad) ? Math.round(skyMaxRad * RAD * 100) / 100 : null;
+  const skylineSpanDeg =
+    skylineMinDeg !== null && skylineMaxDeg !== null
+      ? Math.round((skylineMaxDeg - skylineMinDeg) * 100) / 100
+      : 0;
+
   return {
     obsLat,
     obsLon,
@@ -495,6 +514,13 @@ function computeHorizonAndPeaks(obsLat, obsLon, eyeHeightM) {
     autoMaxDistM,
     farthestVisiblePeak,
     inCoverage,
+    loadedTilesCount: demCache.size,
+    loadedTileIds: [...demCache.keys()].sort(),
+    loadedPeaksCount: cachedPeaks ? cachedPeaks.length : 0,
+    skylineMinDeg,
+    skylineMaxDeg,
+    skylineSpanDeg,
+    farthestSkylineDistM: Math.round(farthestSkylineDistM),
     numRays: NUM_RAYS,
     bandLimitsM: BAND_LIMITS_M,
     bands,

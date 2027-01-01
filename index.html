@@ -38,6 +38,26 @@
 
     <div id="status-toast" class="status-toast hidden" role="status"></div>
 
+    <!-- Prominent Persistent Error Banner (shown only on real runtime/load errors) -->
+    <div id="error-banner" class="error-banner hidden" role="alert">
+      <div class="error-banner-head">
+        <strong id="error-banner-title" class="error-banner-title">Problem loading horizon</strong>
+        <button id="error-banner-close" class="selected-close" aria-label="Dismiss error">×</button>
+      </div>
+      <div id="error-banner-msg" class="error-banner-msg"></div>
+      <div class="error-banner-actions">
+        <button id="error-copy-logs-btn" class="pack-btn primary" type="button">Copy Logs</button>
+        <button id="error-retry-btn" class="pack-btn" type="button">Retry</button>
+      </div>
+    </div>
+
+    <!-- On-canvas Empty-State Card (hidden automatically once real terrain renders) -->
+    <div id="empty-state-card" class="empty-state-card hidden" aria-live="polite">
+      <div id="empty-state-title" class="empty-state-title">Loading…</div>
+      <div id="empty-state-body" class="empty-state-body"></div>
+      <div id="empty-state-actions" class="empty-state-actions"></div>
+    </div>
+
     <!-- Bottom floating HUD -->
     <footer class="hud-bottom">
       <div id="selected-card" class="selected-card hidden">

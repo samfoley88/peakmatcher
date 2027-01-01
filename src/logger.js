@@ -2,7 +2,7 @@
 // Keeps an in-memory ring buffer (300 entries) + small localStorage tail (60 entries across reloads)
 // and builds a single plain-text report ready for one-tap clipboard copy.
 
-export const APP_VERSION = 'v26';
+export const APP_VERSION = 'v27';
 
 const LOG_STORAGE_KEY = 'peakmatcher-logs-v1';
 const MAX_MEM_ENTRIES = 300;
@@ -10,6 +10,17 @@ const MAX_PERSIST_ENTRIES = 60;
 
 const entries = [];
 let persistTimer = null;
+let errorCount = 0;
+let lastErrorMsg = '';
+let errorListener = null;
+
+export function setErrorListener(fn) {
+  errorListener = typeof fn === 'function' ? fn : null;
+}
+
+export function getErrorStats() {
+  return { errorCount, lastErrorMsg };
+}
 
 function fmtBytes(bytes) {
   if (!bytes || bytes <= 0) return '0 MB';
@@ -70,12 +81,20 @@ function schedulePersist() {
   }, 600);
 }
 
-function pushEntry(level, tag, msg, data) {
+function pushEntry(level, tag, msg, data, notifyUi = false) {
   const extra = serializeData(data);
-  const line = `[${formatClockMs(Date.now())}] [${level}] [${tag}] ${msg}${extra ? ' ' + extra : ''}`;
+  const fullMsg = `${msg}${extra ? ' ' + extra : ''}`;
+  const line = `[${formatClockMs(Date.now())}] [${level}] [${tag}] ${fullMsg}`;
   entries.push(line);
   if (entries.length > MAX_MEM_ENTRIES) {
     entries.splice(0, entries.length - MAX_MEM_ENTRIES);
+  }
+  if (level === 'ERROR') {
+    errorCount++;
+    lastErrorMsg = `[${tag}] ${fullMsg}`;
+    if (notifyUi && errorListener) {
+      try { errorListener(tag, fullMsg); } catch { /* ignore */ }
+    }
   }
   schedulePersist();
 }
@@ -88,8 +107,8 @@ export function logWarn(tag, msg, data) {
   pushEntry('WARN', tag, msg, data);
 }
 
-export function logError(tag, msg, data) {
-  pushEntry('ERROR', tag, msg, data);
+export function logError(tag, msg, data, showBanner = true) {
+  pushEntry('ERROR', tag, msg, data, showBanner);
 }
 
 export function getLogCount() {
@@ -104,13 +123,13 @@ export function installGlobalErrorHooks() {
 
   window.addEventListener('error', (e) => {
     const loc = e.filename ? `${e.filename.split('/').pop()}:${e.lineno}:${e.colno}` : '';
-    pushEntry('ERROR', 'WINDOW', `${e.message || 'Uncaught error'}${loc ? ` (${loc})` : ''}`, e.error);
+    pushEntry('ERROR', 'WINDOW', `${e.message || 'Uncaught error'}${loc ? ` (${loc})` : ''}`, e.error, true);
   });
 
   window.addEventListener('unhandledrejection', (e) => {
     const reason = e.reason;
     const msg = reason instanceof Error ? `${reason.name}: ${reason.message}` : serializeData(reason);
-    pushEntry('ERROR', 'PROMISE', `Unhandled rejection: ${msg}`);
+    pushEntry('ERROR', 'PROMISE', `Unhandled rejection: ${msg}`, undefined, true);
   });
 
   const origWarn = console.warn.bind(console);
@@ -186,7 +205,7 @@ export async function buildDiagnosticReport({
 
   const lc = state?.lastCompute;
   const computeLine = lc
-    ? `inCoverage=${lc.inCoverage} | obsEle=${lc.obsEle}m | peaks=${lc.peaks?.length ?? 0} | inRange(vis=${rangeCounts?.visible ?? '?'}, hid=${rangeCounts?.hidden ?? '?'}) | elapsed=${lc.elapsedMs}ms | nearest=${lc.nearestPeak?.name || 'none'}`
+    ? `inCoverage=${lc.inCoverage} | groundEle=${lc.groundEle}m | obsEle=${lc.obsEle}m | sky=${lc.skylineMinDeg ?? '?'}°..${lc.skylineMaxDeg ?? '?'}° (span=${lc.skylineSpanDeg ?? '?'}°) | farSky=${lc.farthestSkylineDistM ? (lc.farthestSkylineDistM / 1000).toFixed(1) + 'km' : '0km'} | workerTiles=${lc.loadedTilesCount ?? '?'}${lc.loadedTileIds?.length ? ' [' + lc.loadedTileIds.slice(0, 8).join(',') + ']' : ''} | workerPeaks=${lc.loadedPeaksCount ?? '?'} | peaks=${lc.peaks?.length ?? 0} | inRange(vis=${rangeCounts?.visible ?? '?'}, hid=${rangeCounts?.hidden ?? '?'}) | elapsed=${lc.elapsedMs}ms | nearest=${lc.nearestPeak?.name || 'none'}`
     : 'not computed yet';
 
   const compassLine = compass
@@ -222,13 +241,26 @@ export async function buildDiagnosticReport({
     ? `type=${conn.type || 'n/a'}, eff=${conn.effectiveType || 'n/a'}, downlink=${conn.downlink ?? 'n/a'}, saveData=${Boolean(conn.saveData)}`
     : 'no NetworkInfo API';
 
+  const ua = navigator.userAgent || '';
+  const inAppMatch = /(FBAN|FBAV|Instagram|Line\/|MicroMessenger|WhatsApp|Snapchat|Twitter|LinkedInApp|; wv\))/i.exec(ua);
+  const capsLine = [
+    `secure=${Boolean(window.isSecureContext)}`,
+    `gzipStream=${typeof DecompressionStream === 'function'}`,
+    `worker=${typeof Worker === 'function'}`,
+    `idb=${typeof indexedDB !== 'undefined'}`,
+    `geo=${'geolocation' in navigator}`,
+    `orient=${'DeviceOrientationEvent' in window}`,
+    `inApp=${inAppMatch ? inAppMatch[1] : 'no'}`,
+  ].join(' | ');
+
   const lines = [
     `=== PeakMatcher Diagnostic Log (${APP_VERSION}) ===`,
     `Time: ${now.toISOString()} (local ${formatClockMs(now.getTime())})`,
     `URL: ${window.location.href}`,
     `Mode: ${isStandalone ? 'PWA standalone' : 'Browser'} | Viewport: ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio || 1}x | Online: ${navigator.onLine}`,
+    `Capabilities: ${capsLine}`,
     `Network: ${netLabel} (${netExtra})`,
-    `UA: ${navigator.userAgent}`,
+    `UA: ${ua}`,
     `SW: ${swState}`,
     `Permissions: geolocation=${geoPerm || 'unknown'} | Storage: ${storageLine}`,
     ...dsLines,
@@ -236,6 +268,7 @@ export async function buildDiagnosticReport({
     `Compass: ${compassLine}`,
     `Settings: ${settingsLine}`,
     `Horizon: ${computeLine}`,
+    `Errors: count=${errorCount}${lastErrorMsg ? ' | last=' + lastErrorMsg : ''}`,
     '',
     `--- Events (${getLogCount()}) ---`,
     ...entries,

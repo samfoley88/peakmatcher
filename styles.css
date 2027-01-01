@@ -574,6 +574,101 @@ html, body {
   opacity: 0;
 }
 
+/* Prominent Persistent Error Banner */
+.error-banner {
+  position: fixed;
+  top: 94px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(420px, calc(100vw - 24px));
+  padding: 11px 13px;
+  border-radius: 13px;
+  background: var(--surface-solid);
+  border: 1.5px solid var(--accent);
+  box-shadow: var(--shadow);
+  z-index: 72;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.error-banner.hidden {
+  display: none;
+}
+
+.error-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.error-banner-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.error-banner-msg {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.error-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* On-canvas Empty-State Guidance Card (disappears once terrain loads) */
+.empty-state-card {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(350px, calc(100vw - 32px));
+  padding: 16px 16px 14px;
+  border-radius: 16px;
+  background: var(--surface);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  z-index: 15;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.empty-state-card.hidden {
+  display: none;
+}
+
+.empty-state-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.empty-state-body {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.empty-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 4px;
+}
+
 /* Modal Sheet (Location Picker / Offline Datastore / Calibration) */
 .sheet-backdrop {
   position: fixed;

@@ -30,6 +30,9 @@ async function gunzipJsonResponse(resp) {
   const head = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
   let raw = buf;
   if (head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b) {
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('Browser lacks gzip DecompressionStream (update Safari/Chrome or open in main browser)');
+    }
     const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
     raw = await new Response(stream).arrayBuffer();
   }
@@ -321,20 +324,28 @@ export class OfflineDatastore {
   }
 
   async _fetchCatalogNetwork() {
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
-    try {
-      const resp = await fetch('./data/catalog.json.gz', { cache: 'no-cache', signal: ctrl?.signal });
-      if (timer) clearTimeout(timer);
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const cat = await gunzipJsonResponse(resp);
-      await idbPut(this.db, 'meta', 'catalog', cat);
-      this._indexCatalog(cat);
-      return cat;
-    } catch (err) {
-      if (timer) clearTimeout(timer);
-      throw err;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const t0 = performance.now();
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : null;
+      try {
+        const resp = await fetch('./data/catalog.json.gz', { cache: 'no-cache', signal: ctrl?.signal });
+        if (timer) clearTimeout(timer);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const cat = await gunzipJsonResponse(resp);
+        await idbPut(this.db, 'meta', 'catalog', cat);
+        this._indexCatalog(cat);
+        logInfo('DATA', `Catalog network fetch OK in ${Math.round(performance.now() - t0)}ms (attempt ${attempt + 1})`);
+        return cat;
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        lastErr = err;
+        logWarn('DATA', `Catalog fetch attempt ${attempt + 1} failed after ${Math.round(performance.now() - t0)}ms: ${err?.message || err}`);
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 900));
+      }
     }
+    throw lastErr || new Error('Catalog fetch failed');
   }
 
   async init() {

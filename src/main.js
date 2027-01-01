@@ -7,6 +7,7 @@ import { fetchLocalOsmPeaks, osmCellForLatLon } from './osm-enrich.js';
 import {
   APP_VERSION,
   installGlobalErrorHooks,
+  setErrorListener,
   logInfo,
   logWarn,
   logError,
@@ -194,6 +195,16 @@ const locDot = document.getElementById('loc-dot');
 const locTitle = document.getElementById('loc-title');
 const locSub = document.getElementById('loc-sub');
 const statusToast = document.getElementById('status-toast');
+const errorBanner = document.getElementById('error-banner');
+const errorBannerTitle = document.getElementById('error-banner-title');
+const errorBannerMsg = document.getElementById('error-banner-msg');
+const errorBannerClose = document.getElementById('error-banner-close');
+const errorCopyLogsBtn = document.getElementById('error-copy-logs-btn');
+const errorRetryBtn = document.getElementById('error-retry-btn');
+const emptyStateCard = document.getElementById('empty-state-card');
+const emptyStateTitle = document.getElementById('empty-state-title');
+const emptyStateBody = document.getElementById('empty-state-body');
+const emptyStateActions = document.getElementById('empty-state-actions');
 
 // Selected feature card
 const selectedCard = document.getElementById('selected-card');
@@ -280,26 +291,109 @@ const logsCloseBtn = document.getElementById('logs-close-btn');
 // Core modules
 const datastore = new OfflineDatastore();
 const renderer = new PanoramaRenderer(canvas);
-const worker = new Worker('./src/horizon-worker.js');
-
+let worker = null;
 let workerReqId = 0;
 const workerPending = new Map();
-worker.onmessage = (e) => {
-  const { id, ok, error, ...rest } = e.data;
-  const entry = workerPending.get(id);
-  if (!entry) return;
-  workerPending.delete(id);
-  if (ok) entry.resolve(rest);
-  else entry.reject(new Error(error || 'Worker error'));
-};
+let startupFailed = false;
+let hasAnyCachedData = false;
 
-function callWorker(msg, transfers = []) {
+function showErrorBanner(title, detail) {
+  errorBannerTitle.textContent = title || 'Something went wrong';
+  errorBannerMsg.textContent = String(detail || '').slice(0, 260);
+  errorBanner.classList.remove('hidden');
+}
+
+function hideErrorBanner() {
+  errorBanner.classList.add('hidden');
+}
+
+setErrorListener((tag, msg) => {
+  const friendlyTitle =
+    tag === 'WORKER'
+      ? 'Terrain engine error'
+      : tag === 'INIT'
+        ? 'Startup error'
+        : tag === 'COMPUTE'
+          ? 'Horizon error'
+          : 'App error';
+  showErrorBanner(friendlyTitle, msg);
+});
+
+errorBannerClose.addEventListener('click', hideErrorBanner);
+
+function rejectAllWorkerPending(err) {
+  for (const [id, entry] of workerPending.entries()) {
+    clearTimeout(entry.timer);
+    workerPending.delete(id);
+    entry.reject(err);
+  }
+}
+
+function initWorker() {
+  if (worker) return worker;
+  if (typeof Worker !== 'function') {
+    logError('WORKER', 'Web Workers are not supported in this browser');
+    return null;
+  }
+  try {
+    const w = new Worker('./src/horizon-worker.js');
+    w.onmessage = (e) => {
+      const { id, ok, error, ...rest } = e.data || {};
+      const entry = workerPending.get(id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      workerPending.delete(id);
+      if (ok) entry.resolve(rest);
+      else entry.reject(new Error(error || 'Worker error'));
+    };
+    w.onerror = (e) => {
+      const loc = e.filename ? `${e.filename.split('/').pop()}:${e.lineno}` : '';
+      const msg = `${e.message || 'Worker crashed'}${loc ? ` (${loc})` : ''}`;
+      logError('WORKER', msg);
+      worker = null;
+      rejectAllWorkerPending(new Error(msg));
+    };
+    w.onmessageerror = () => {
+      const msg = 'Worker message deserialization error';
+      logError('WORKER', msg);
+      worker = null;
+      rejectAllWorkerPending(new Error(msg));
+    };
+    worker = w;
+    return w;
+  } catch (err) {
+    logError('WORKER', 'Failed to create horizon worker', err);
+    worker = null;
+    return null;
+  }
+}
+
+function callWorker(msg, transfers = [], timeoutMs = 25000) {
+  const w = initWorker();
+  if (!w) return Promise.reject(new Error('Horizon worker unavailable in this browser'));
   const id = ++workerReqId;
   return new Promise((resolve, reject) => {
-    workerPending.set(id, { resolve, reject });
-    worker.postMessage({ ...msg, id }, transfers);
+    const timer = setTimeout(() => {
+      if (!workerPending.has(id)) return;
+      workerPending.delete(id);
+      const err = new Error(`Horizon worker timed out (${Math.round(timeoutMs / 1000)}s) on ${msg.type}`);
+      logError('WORKER', err.message);
+      try { w.terminate(); } catch { /* ignore */ }
+      worker = null;
+      reject(err);
+    }, timeoutMs);
+    workerPending.set(id, { resolve, reject, timer });
+    try {
+      w.postMessage({ ...msg, id }, transfers);
+    } catch (err) {
+      clearTimeout(timer);
+      workerPending.delete(id);
+      reject(err);
+    }
   });
 }
+
+initWorker();
 
 let toastTimer = null;
 function showToast(text, persist = false) {
@@ -551,6 +645,66 @@ function updateLocationAccuracyFlags() {
   }
 }
 
+function updateEmptyState() {
+  // Hide completely once real horizon terrain is rendered
+  if (state.lastCompute?.inCoverage) {
+    emptyStateCard.classList.add('hidden');
+    return;
+  }
+
+  emptyStateActions.innerHTML = '';
+  const addBtn = (label, onClick, primary = false) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `pack-btn${primary ? ' primary' : ''}`;
+    b.textContent = label;
+    b.addEventListener('click', () => onClick(b));
+    emptyStateActions.appendChild(b);
+    return b;
+  };
+
+  if (!datastoreReady) {
+    if (startupFailed) {
+      emptyStateTitle.textContent = 'Could Not Load Map Directory';
+      emptyStateBody.textContent =
+        'Check your internet connection and tap Retry, or copy diagnostic logs to troubleshoot.';
+      addBtn('Retry', () => retryStartupOrHorizon(), true);
+      addBtn('Copy Logs', (btn) => handleCopyLogs(btn));
+    } else {
+      emptyStateTitle.textContent = 'Loading Global Map Directory…';
+      emptyStateBody.textContent = 'Preparing worldwide offline terrain & peak index.';
+    }
+    emptyStateCard.classList.remove('hidden');
+    return;
+  }
+
+  if (!hasLocation()) {
+    emptyStateTitle.textContent = 'Waiting for Your Location';
+    emptyStateBody.textContent =
+      'Allow GPS location access to see peaks around you, or enter coordinates / browse offline maps.';
+    addBtn('Locate Me', () => requestGpsLocation(false), true);
+    addBtn('Enter Coords', () => openSheet());
+    addBtn('Browse Maps', () => packsPage.open('browse'));
+    emptyStateCard.classList.remove('hidden');
+    return;
+  }
+
+  if (!hasAnyCachedData || (state.lastCompute && !state.lastCompute.inCoverage)) {
+    const tid = tileIdForLatLon(state.lat, state.lon);
+    emptyStateTitle.textContent = 'No Offline Terrain Downloaded Here';
+    emptyStateBody.textContent =
+      `Terrain tile ${tid} isn't saved on this device yet — download maps for this area to draw the 360° horizon and peaks.`;
+    addBtn('Download Maps for Here', () => promptLocationMapsSuggestion(state.locationSource === 'custom' ? 'manual' : 'startup'), true);
+    addBtn('Browse Regions', () => packsPage.open('browse'));
+    emptyStateCard.classList.remove('hidden');
+    return;
+  }
+
+  emptyStateTitle.textContent = 'Computing 360° Horizon…';
+  emptyStateBody.textContent = `Loading cached terrain for ${state.lat.toFixed(3)}, ${state.lon.toFixed(3)}.`;
+  emptyStateCard.classList.remove('hidden');
+}
+
 function updateLocationHud() {
   updateLocationAccuracyFlags();
   locTitle.textContent = state.locationName;
@@ -558,6 +712,7 @@ function updateLocationHud() {
     locSub.textContent = 'Allow GPS or tap to enter coordinates';
     sheetCoordsBtn.classList.add('hidden');
     sheetCoordsMenu.classList.add('hidden');
+    updateEmptyState();
     return;
   }
   sheetCoordsBtn.classList.remove('hidden');
@@ -572,6 +727,7 @@ function updateLocationHud() {
   const nearPart = state.lastCompute?.nearestPeak ? ` · near ${state.lastCompute.nearestPeak.name}` : '';
   locSub.textContent = `${state.lat.toFixed(4)}, ${state.lon.toFixed(4)} · ${elevPart} · ${peakPart}${nearPart}`;
   applyMapsLink(sheetMapsLink, state.lat, state.lon, state.locationName);
+  updateEmptyState();
 }
 
 function updateSelectedPinControls(peak) {
@@ -799,7 +955,7 @@ async function recomputeHorizon(suppressSummaryToast = false) {
     const rc = getRangeCounts();
     logInfo(
       'COMPUTE',
-      `lat=${state.lat.toFixed(4)} lon=${state.lon.toFixed(4)} cov=${result.inCoverage} ele=${result.obsEle}m tiles=${tileRequests.length} peaks=${result.peaks?.length ?? 0} inRange(vis=${rc.visible},hid=${rc.hidden}) ${result.elapsedMs}ms`
+      `lat=${state.lat.toFixed(4)} lon=${state.lon.toFixed(4)} cov=${result.inCoverage} ground=${result.groundEle}m obs=${result.obsEle}m sky=${result.skylineMinDeg}..${result.skylineMaxDeg}deg(span=${result.skylineSpanDeg}) wTiles=${result.loadedTilesCount} wPeaks=${result.loadedPeaksCount} inRange(vis=${rc.visible},hid=${rc.hidden}) ${result.elapsedMs}ms`
     );
 
     if (!result.inCoverage) {
@@ -810,6 +966,7 @@ async function recomputeHorizon(suppressSummaryToast = false) {
         maybePromptAreaDownload(state.locationSource === 'custom');
       }
     } else {
+      hideErrorBanner();
       // Auto-enrich local landmarks from OpenStreetMap in the background (~5-150 KB, cached offline)
       maybeAutoFetchOsmForCurrentLocation();
 
@@ -1290,6 +1447,7 @@ async function refreshDatastoreUi() {
   updateNetworkBadge();
   try {
     const sum = await datastore.getCacheSummary();
+    hasAnyCachedData = sum.hasAnyData;
     const cachedMb = formatBytesMb(sum.cachedBytes);
     storageBadge.textContent = sum.persisted ? `${cachedMb} · Persistent` : `${cachedMb} cached`;
 
@@ -1796,9 +1954,12 @@ function closeLogsModal() {
   logsModal.classList.add('hidden');
 }
 
-copyLogsBtn.addEventListener('click', async () => {
-  copyLogsBtn.disabled = true;
-  copyLogsBtn.textContent = 'Copying…';
+async function handleCopyLogs(triggerBtn = null) {
+  const prevLabel = triggerBtn ? triggerBtn.textContent : '';
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Copying…';
+  }
   try {
     const report = await buildDiagnosticReport({
       state,
@@ -1820,12 +1981,21 @@ copyLogsBtn.addEventListener('click', async () => {
       }, 40);
     }
   } catch (err) {
-    logError('UI', 'Copy logs failed', err);
+    logError('UI', 'Copy logs failed', err, false);
     showToast('Could not build logs: ' + err.message);
   } finally {
-    copyLogsBtn.disabled = false;
-    copyLogsBtn.textContent = 'Copy Logs';
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = prevLabel || 'Copy Logs';
+    }
   }
+}
+
+copyLogsBtn.addEventListener('click', () => handleCopyLogs(copyLogsBtn));
+errorCopyLogsBtn.addEventListener('click', () => handleCopyLogs(errorCopyLogsBtn));
+errorRetryBtn.addEventListener('click', () => {
+  hideErrorBanner();
+  retryStartupOrHorizon();
 });
 
 logsCopyRetryBtn.addEventListener('click', async () => {
@@ -1912,28 +2082,14 @@ if ('serviceWorker' in navigator) {
     });
 }
 
-async function init() {
-  logInfo('INIT', `PeakMatcher ${APP_VERSION} starting (savedGps=${Boolean(savedGps)}, net=${getNetworkInfo().label})`);
-  compass.setCalibrationOffset(initialSettings.calibrationOffsetDeg);
-  syncSettingsControls();
-  latInput.value = hasLocation() ? state.lat.toFixed(5) : '';
-  lonInput.value = hasLocation() ? state.lon.toFixed(5) : '';
-  updateLocationHud();
-  requestAnimationFrame(renderLoop);
-
-  // Auto-show the quick About intro once on a visitor's first visit
-  if (!hasSeenAbout()) {
-    openAboutModal();
-  }
-
-  // Default ON at startup: start Compass & GPS location immediately
-  startCompass(true);
-  requestGpsLocation(true);
-
+async function initDatastoreAndRun() {
+  startupFailed = false;
+  updateEmptyState();
   try {
     await datastore.init();
     datastoreReady = true;
     const sum = await datastore.getCacheSummary();
+    hasAnyCachedData = sum.hasAnyData;
     logInfo('INIT', `Datastore ready: tiles=${sum.cachedTiles}, packs=${sum.installedLeafCount}, outdated=${sum.outdatedLeafCount}, persisted=${sum.persisted}`);
 
     if (!sum.hasAnyData) {
@@ -1961,11 +2117,48 @@ async function init() {
     }
 
     await refreshDatastoreUi();
+    updateEmptyState();
   } catch (err) {
+    startupFailed = true;
     logError('INIT', 'Startup failed', err);
     console.error(err);
     showToast('Startup error: ' + err.message, true);
+    updateEmptyState();
   }
+}
+
+function retryStartupOrHorizon() {
+  if (!datastoreReady) {
+    initDatastoreAndRun();
+  } else if (hasLocation()) {
+    recomputeHorizon();
+  } else {
+    requestGpsLocation(false);
+  }
+}
+
+async function init() {
+  logInfo('INIT', `PeakMatcher ${APP_VERSION} starting (savedGps=${Boolean(savedGps)}, net=${getNetworkInfo().label})`);
+  if (typeof DecompressionStream !== 'function') {
+    logError('INIT', 'Browser lacks gzip DecompressionStream — update iOS/Safari (16.4+) or Chrome, or open outside in-app browser');
+  }
+  compass.setCalibrationOffset(initialSettings.calibrationOffsetDeg);
+  syncSettingsControls();
+  latInput.value = hasLocation() ? state.lat.toFixed(5) : '';
+  lonInput.value = hasLocation() ? state.lon.toFixed(5) : '';
+  updateLocationHud();
+  requestAnimationFrame(renderLoop);
+
+  // Auto-show the quick About intro once on a visitor's first visit
+  if (!hasSeenAbout()) {
+    openAboutModal();
+  }
+
+  // Default ON at startup: start Compass & GPS location immediately
+  startCompass(true);
+  requestGpsLocation(true);
+
+  await initDatastoreAndRun();
 }
 
 init();
