@@ -109,6 +109,37 @@ export function parseTileId(tileId) {
   return { lat, lon, band: m[1] + m[2] };
 }
 
+export function tileIdForLatLon(lat, lon) {
+  const lf = Math.floor(lat);
+  const lof = Math.floor(lon);
+  const ns = lf >= 0 ? 'N' : 'S';
+  const ew = lof >= 0 ? 'E' : 'W';
+  return `${ns}${String(Math.abs(lf)).padStart(2, '0')}${ew}${String(Math.abs(lof)).padStart(3, '0')}`;
+}
+
+async function fetchWithRetry(url, opts = {}, retries = 2) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (opts.signal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+    try {
+      const resp = await fetch(url, opts);
+      if (resp.ok) return resp;
+      // Don't retry permanent 404/403 errors
+      if (resp.status === 404 || resp.status === 403) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      lastErr = new Error(`HTTP ${resp.status}`);
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      lastErr = err;
+    }
+    if (attempt < retries) {
+      await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+    }
+  }
+  throw lastErr || new Error('Network error');
+}
+
 function haversineKm(lat1, lon1, lat2, lon2) {
   const dLat = (lat2 - lat1) * DEG;
   const dLon = (lon2 - lon1) * DEG;
@@ -677,14 +708,15 @@ export class OfflineDatastore {
 
     // 1. Core travel-radius tiles + true interior vantage elevation (ignore overhanging far corners!)
     const coreTileIds = [];
+    const exactTid = tileIdForLatLon(lat, lon);
     let vantageElev = 60;
     for (let i = 0; i < this.tileIndex.length; i++) {
       const t = this.tileIndex[i];
       const d = distToBoxKm(lat, lon, t.lat, t.lat + 1, t.lon, t.lon + 1);
-      if (d <= radiusKm) {
+      if (d <= radiusKm || t.id === exactTid) {
         coreTileIds.push(t.id);
         const dCenter = haversineKm(lat, lon, t.lat + 0.5, t.lon + 0.5);
-        if (dCenter <= radiusKm + 25 && t.maxElev > vantageElev) {
+        if ((dCenter <= radiusKm + 25 || t.id === exactTid) && t.maxElev > vantageElev) {
           vantageElev = t.maxElev;
         }
       }
@@ -832,8 +864,13 @@ export class OfflineDatastore {
     return `${base}/${parsed.band}/${tileId}.hgt.gz`;
   }
 
-  // Download missing/outdated feature packs + missing DEM tiles (deduplicated) with live progress & cancel support
-  async downloadSelection({ tileIds = [], leafPacks = [], label = 'Offline Maps' }, onProgress, abortSignal) {
+  // Download missing/outdated feature packs + missing DEM tiles (deduplicated) with retries,
+  // nearest-to-observer priority, live progress, and partial-failure resilience.
+  async downloadSelection(
+    { tileIds = [], leafPacks = [], label = 'Offline Maps', priorityLat = null, priorityLon = null },
+    onProgress,
+    abortSignal
+  ) {
     if (!this.catalog) await this.init();
     const inst = await this.getInstalledState();
     const tiles = this.catalog.tiles || {};
@@ -848,21 +885,36 @@ export class OfflineDatastore {
     }
 
     const tilesToFetch = [];
+    const seenTiles = new Set();
     for (const tid of tileIds) {
+      if (seenTiles.has(tid)) continue;
+      seenTiles.add(tid);
       if (!inst.demSet.has(tid) && tiles[tid]) {
         tilesToFetch.push(tid);
         totalToFetch += tiles[tid][0] || 0;
       }
     }
 
+    // Download tiles closest to the user's current/manual location FIRST so their spot works immediately
+    if (typeof priorityLat === 'number' && typeof priorityLon === 'number' && tilesToFetch.length > 1) {
+      tilesToFetch.sort((a, b) => {
+        const pa = parseTileId(a);
+        const pb = parseTileId(b);
+        const da = pa ? distToBoxKm(priorityLat, priorityLon, pa.lat, pa.lat + 1, pa.lon, pa.lon + 1) : 1e9;
+        const db = pb ? distToBoxKm(priorityLat, priorityLon, pb.lat, pb.lat + 1, pb.lon, pb.lon + 1) : 1e9;
+        return da - db;
+      });
+    }
+
     const totalItems = packsToFetch.length + tilesToFetch.length;
     if (totalItems === 0) {
       onProgress?.({ label: `${label} already up to date`, pct: 100, doneBytes: 0, totalBytes: 0, doneItems: 0, totalItems: 0 });
-      return await this.getCacheSummary();
+      return { summary: await this.getCacheSummary(), failedItems: [] };
     }
 
     let doneBytes = 0;
     let doneItems = 0;
+    const failedItems = [];
     const denom = Math.max(1, totalToFetch);
     const report = (text) => {
       onProgress?.({
@@ -880,15 +932,19 @@ export class OfflineDatastore {
     for (const lp of packsToFetch) {
       if (abortSignal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
       report(`Features: ${lp.name} (${formatBytesMb(lp.peaksBytes)})`);
-      const resp = await fetch('./' + lp.peaksFile, { cache: 'no-cache', signal: abortSignal });
-      if (!resp.ok) throw new Error(`Failed to fetch ${lp.name} features (HTTP ${resp.status})`);
-      const buf = await resp.arrayBuffer();
-      await idbPut(this.db, 'peaks', lp.id, buf);
-      packVersions[lp.id] = lp.v;
-      await idbPut(this.db, 'meta', 'packVersions', packVersions);
-      doneBytes += lp.peaksBytes || buf.byteLength;
-      doneItems++;
-      report(`Saved ${lp.name} features`);
+      try {
+        const resp = await fetchWithRetry('./' + lp.peaksFile, { cache: 'no-cache', signal: abortSignal }, 2);
+        const buf = await resp.arrayBuffer();
+        await idbPut(this.db, 'peaks', lp.id, buf);
+        packVersions[lp.id] = lp.v;
+        await idbPut(this.db, 'meta', 'packVersions', packVersions);
+        doneBytes += lp.peaksBytes || buf.byteLength;
+        doneItems++;
+        report(`Saved ${lp.name} features`);
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        failedItems.push({ kind: 'pack', id: lp.id, name: lp.name, error: err?.message || String(err) });
+      }
     }
 
     for (const tid of tilesToFetch) {
@@ -896,21 +952,25 @@ export class OfflineDatastore {
       const expectedBytes = tiles[tid]?.[0] || 0;
       const sourceTag = tiles[tid]?.[1] === 1 ? 'Copernicus' : '30m DEM';
       report(`Terrain ${tid} (${formatBytesMb(expectedBytes)} · ${sourceTag})`);
-      const resp = await fetch(this._tileUrl(tid), { signal: abortSignal });
-      if (!resp.ok) throw new Error(`Failed to fetch DEM tile ${tid} (HTTP ${resp.status})`);
-      const buf = await resp.arrayBuffer();
-      await idbPut(this.db, 'dem', tid, buf);
-      doneBytes += expectedBytes || buf.byteLength;
-      doneItems++;
-      report(`Cached ${tid} (${doneItems}/${totalItems})`);
+      try {
+        const resp = await fetchWithRetry(this._tileUrl(tid), { signal: abortSignal }, 2);
+        const buf = await resp.arrayBuffer();
+        await idbPut(this.db, 'dem', tid, buf);
+        doneBytes += expectedBytes || buf.byteLength;
+        doneItems++;
+        report(`Cached ${tid} (${doneItems}/${totalItems})`);
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        failedItems.push({ kind: 'tile', id: tid, name: tid, error: err?.message || String(err) });
+      }
     }
 
     if (navigator.storage?.persist) {
       try { await navigator.storage.persist(); } catch { /* ignore */ }
     }
 
-    report(`${label} ready offline`);
-    return await this.getCacheSummary();
+    report(failedItems.length > 0 ? `Completed with ${failedItems.length} failed` : `${label} ready offline`);
+    return { summary: await this.getCacheSummary(), failedItems };
   }
 
   async removeSelection({ tileIds = [], leafPacks = [] }) {

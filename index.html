@@ -121,8 +121,8 @@
 
         <div class="section-label">Manual Coordinates (Decimal)</div>
         <div class="coord-form">
-          <input id="lat-input" type="number" step="0.0001" placeholder="Lat" aria-label="Latitude" />
-          <input id="lon-input" type="number" step="0.0001" placeholder="Lon" aria-label="Longitude" />
+          <input id="lat-input" type="text" inputmode="decimal" placeholder="Lat (or paste lat, lon)" aria-label="Latitude" />
+          <input id="lon-input" type="text" inputmode="decimal" placeholder="Lon" aria-label="Longitude" />
           <button id="coord-go-btn" class="btn" style="flex:0 0 auto;min-width:64px">Go</button>
         </div>
 
@@ -226,6 +226,11 @@
         <div id="packs-updates-banner" class="packs-updates-banner hidden">
           <span id="packs-updates-text"></span>
           <button id="packs-update-all-btn" class="pack-btn update" type="button">Update All</button>
+        </div>
+
+        <div id="packs-error-banner" class="packs-error-banner hidden">
+          <span id="packs-error-text"></span>
+          <button id="packs-error-dismiss-btn" class="pack-btn" type="button">Dismiss</button>
         </div>
 
         <div class="search-input-wrap" style="margin-bottom:8px">

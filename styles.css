@@ -537,7 +537,7 @@ html, body {
   border: 1px solid var(--border);
   font-size: 12px;
   color: var(--ink);
-  z-index: 25;
+  z-index: 75;
   pointer-events: none;
   transition: opacity 0.25s ease;
   max-width: calc(100vw - 24px);
@@ -1024,6 +1024,24 @@ html, body {
 }
 
 .packs-updates-banner.hidden {
+  display: none;
+}
+
+.packs-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.packs-error-banner.hidden {
   display: none;
 }
 

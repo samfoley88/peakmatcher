@@ -51,6 +51,9 @@ export class PacksPageController {
     this.updatesBanner = document.getElementById('packs-updates-banner');
     this.updatesBannerText = document.getElementById('packs-updates-text');
     this.updateAllBtn = document.getElementById('packs-update-all-btn');
+    this.errorBanner = document.getElementById('packs-error-banner');
+    this.errorBannerText = document.getElementById('packs-error-text');
+    this.errorDismissBtn = document.getElementById('packs-error-dismiss-btn');
 
     this.searchInput = document.getElementById('packs-search-input');
     this.searchClearBtn = document.getElementById('packs-search-clear');
@@ -67,6 +70,9 @@ export class PacksPageController {
     this.checkUpdatesBtn.addEventListener('click', () => this.handleCheckUpdates());
     this.cancelDlBtn.addEventListener('click', () => {
       if (this.abortCtrl) this.abortCtrl.abort();
+    });
+    this.errorDismissBtn.addEventListener('click', () => {
+      this.errorBanner.classList.add('hidden');
     });
 
     this.clearBtn.addEventListener('click', () => {
@@ -228,13 +234,21 @@ export class PacksPageController {
   async _runDownload({ label, tileIds, leafPacks }) {
     this.isDownloading = true;
     this.abortCtrl = new AbortController();
+    this.errorBanner.classList.add('hidden');
     this.progressBox.classList.remove('hidden');
     this.progressBar.style.width = '2%';
     this.progressText.textContent = `Starting ${label}…`;
 
+    const appState = this.getState();
     try {
-      await this.datastore.downloadSelection(
-        { tileIds, leafPacks, label },
+      const res = await this.datastore.downloadSelection(
+        {
+          tileIds,
+          leafPacks,
+          label,
+          priorityLat: appState.lat,
+          priorityLon: appState.lon,
+        },
         ({ label: stepLabel, pct, doneBytes, totalBytes }) => {
           this.progressBar.style.width = `${Math.max(2, pct)}%`;
           const sizePart = totalBytes > 0 ? ` · ${formatBytesMb(doneBytes)} / ${formatBytesMb(totalBytes)}` : '';
@@ -242,11 +256,20 @@ export class PacksPageController {
         },
         this.abortCtrl.signal
       );
-      this.showToast(`${label} ready offline`);
+      if (res?.failedItems?.length > 0) {
+        const names = res.failedItems.slice(0, 3).map((x) => `${x.name} (${x.error})`).join(', ');
+        this.errorBannerText.textContent = `${res.failedItems.length} item${res.failedItems.length === 1 ? '' : 's'} failed: ${names}. Tap Download again to retry.`;
+        this.errorBanner.classList.remove('hidden');
+        this.showToast(`Download incomplete (${res.failedItems.length} failed)`);
+      } else {
+        this.showToast(`${label} ready offline`);
+      }
     } catch (err) {
       if (err?.name === 'AbortError') {
         this.showToast('Download cancelled (completed tiles were kept)');
       } else {
+        this.errorBannerText.textContent = 'Download failed: ' + err.message;
+        this.errorBanner.classList.remove('hidden');
         this.showToast('Download failed: ' + err.message);
       }
     } finally {

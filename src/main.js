@@ -1,4 +1,4 @@
-import { OfflineDatastore, getNetworkInfo, formatBytesMb } from './datastore.js';
+import { OfflineDatastore, getNetworkInfo, formatBytesMb, tileIdForLatLon } from './datastore.js';
 import { CompassController } from './compass.js';
 import { PanoramaRenderer, formatCardinal, formatDistance, CATEGORY_NAMES, featurePinId } from './renderer.js';
 import { getCelestialPositions } from './celestial.js';
@@ -715,7 +715,12 @@ async function recomputeHorizon() {
     updateLocationHud();
 
     if (!result.inCoverage) {
-      showToast('No offline maps cached here — open Location → Manage Offline Maps');
+      const missingTid = tileIdForLatLon(state.lat, state.lon);
+      showToast(`Terrain tile ${missingTid} not downloaded yet — tap Download to add this area`);
+      // Automatically prompt to download offline maps when landing in an uncached region (manual location or travel!)
+      if (!packsPage.isOpen && !packsPage.isDownloading && downloadModal.classList.contains('hidden')) {
+        maybePromptAreaDownload(state.locationSource === 'custom');
+      }
     } else if (!(state.locationSource === 'gps' && state.gpsAccuracyM >= 250)) {
       const visibleInRange = getVisibleCountInRange();
       const rangeStr = formatDistance(state.maxDistM, state.distUnit);
@@ -822,6 +827,8 @@ function requestGpsLocation(silentStart = false) {
         if (!gotFix) {
           navigator.geolocation.getCurrentPosition(
             (pos) => {
+              // Never overwrite a user's manually chosen coordinates with a delayed fallback GPS fix
+              if (state.locationSource === 'custom') return;
               const { latitude, longitude, accuracy } = pos.coords;
               const acc = Math.round(accuracy || 0);
               const label = acc >= 250 ? `Approx GPS (±${acc}m)` : `My GPS (±${acc}m)`;
@@ -877,6 +884,7 @@ async function toggleCompass() {
 let pendingModal = null;
 let awaitingStartupSuggestion = false;
 let startupSuggestionTimer = null;
+let lastAutoPromptTileId = null;
 
 function showDownloadConfirm({
   title,
@@ -961,38 +969,39 @@ openPacksBtn.addEventListener('click', () => {
   packsPage.open();
 });
 
-// On initial startup with no cached offline maps yet, take current location, assume a 50-mile travel radius,
-// and suggest the exact 50-mile download + overlapping regional packs (respecting Wi-Fi vs Mobile Data).
-async function maybeShowStartupSuggestion() {
-  if (!awaitingStartupSuggestion || !datastoreReady || !datastore.catalog) return;
-  awaitingStartupSuggestion = false;
-  if (startupSuggestionTimer) {
-    clearTimeout(startupSuggestionTimer);
-    startupSuggestionTimer = null;
-  }
+// Suggest offline maps for current/manual location (assumes 50 mi / 80 km travel radius + horizon view).
+// Triggered automatically on initial startup, when entering a manual location without cached maps,
+// or when travelling via GPS into an uncached 1°x1° tile.
+async function promptLocationMapsSuggestion(reason = 'startup') {
+  if (!datastoreReady || !datastore.catalog) return;
+  const tid = tileIdForLatLon(state.lat, state.lon);
+  lastAutoPromptTileId = tid;
 
   const inst = await datastore.getInstalledState();
-  const plan = datastore.getRadiusPlan(state.lat, state.lon, 50, inst, true);
-  const corePlan = datastore.getRadiusPlan(state.lat, state.lon, 50, inst, false);
-  const net = getNetworkInfo();
   const isMi = state.distUnit === 'mi';
+  const plan = datastore.getRadiusPlan(state.lat, state.lon, 50, inst, true, isMi ? null : 80);
+  const corePlan = datastore.getRadiusPlan(state.lat, state.lon, 50, inst, false, isMi ? null : 80);
+  const net = getNetworkInfo();
   const distStr = isMi ? '50 miles' : '80 km';
 
   if (!net.online) {
-    showToast('Offline — connect briefly to download maps for your area', true);
+    showToast(`Offline — connect briefly to download terrain tile ${tid} for this area`, true);
     return;
   }
 
   if (!plan.inSupportedRegion) {
     showDownloadConfirm({
-      title: 'Choose Offline Maps',
-      body: `No offline terrain is downloaded yet. Browse our global catalog to download offline maps for your trip (${net.label}).`,
+      title: 'No Land Terrain at These Coordinates',
+      body: `Coordinates ${state.lat.toFixed(4)}, ${state.lon.toFixed(4)} (${tid}) appear to be open ocean or outside 30m DEM coverage. Browse worldwide regions to choose a land pack.`,
       confirmLabel: 'Browse Worldwide Regions',
-      cancelLabel: 'Later',
+      cancelLabel: 'Dismiss',
       onConfirm: () => packsPage.open('browse'),
     });
     return;
   }
+
+  // If everything in the 50 mi / 80 km plan is already downloaded, nothing to prompt
+  if (plan.ready || plan.missingBytes <= 0) return;
 
   const packListHtml = plan.suggestedPacks
     .slice(0, 3)
@@ -1020,11 +1029,19 @@ async function maybeShowStartupSuggestion() {
     haloLine;
 
   const offerCoreAlt =
-    corePlan.missingBytes > 0 && plan.missingBytes - corePlan.missingBytes > 5 * 1024 * 1024;
+    corePlan.missingBytes > 0 && plan.missingBytes - corePlan.missingBytes > 4 * 1024 * 1024;
+  const heading =
+    reason === 'manual'
+      ? `Download Maps for Manual Point?`
+      : `Suggested Offline Maps (${distStr})`;
+  const intro =
+    reason === 'manual'
+      ? `Terrain for ${state.lat.toFixed(4)}, ${state.lon.toFixed(4)} (${tid}) isn't downloaded yet. `
+      : `Based on your location (${state.locationName}), here are the offline terrain & peak packs covering a ${distStr} travel radius and surrounding skyline. `;
 
   showDownloadConfirm({
-    title: `Suggested Offline Maps (${distStr})`,
-    body: `Based on your location (${state.locationName}), here are the offline terrain & peak packs covering a ${distStr} travel radius and surrounding skyline. ${netNote}`,
+    title: heading,
+    body: `${intro}${netNote}`,
     extraHtml,
     confirmLabel: `Download ${distStr} + Horizon (${formatBytesMb(plan.missingBytes)})`,
     altLabel: offerCoreAlt
@@ -1052,6 +1069,24 @@ async function maybeShowStartupSuggestion() {
       : null,
     onBrowse: () => packsPage.open('browse'),
   });
+}
+
+async function maybeShowStartupSuggestion() {
+  if (!awaitingStartupSuggestion || !datastoreReady || !datastore.catalog) return;
+  awaitingStartupSuggestion = false;
+  if (startupSuggestionTimer) {
+    clearTimeout(startupSuggestionTimer);
+    startupSuggestionTimer = null;
+  }
+  await promptLocationMapsSuggestion('startup');
+}
+
+function maybePromptAreaDownload(isManual = false) {
+  if (!datastoreReady || !datastore.catalog || awaitingStartupSuggestion) return;
+  const tid = tileIdForLatLon(state.lat, state.lon);
+  // Always prompt when the user explicitly enters a new manual location; throttle GPS auto-prompts per tile
+  if (!isManual && lastAutoPromptTileId === tid) return;
+  promptLocationMapsSuggestion(isManual ? 'manual' : 'travel');
 }
 
 function updateNetworkBadge() {
@@ -1483,16 +1518,39 @@ themeBtn.addEventListener('click', () => {
   saveSettings();
 });
 
+// Allow pasting "15.0069900, 74.0286060" directly into the Latitude box (auto-splits lat & lon!)
+latInput.addEventListener('input', () => {
+  const val = latInput.value.trim();
+  if (val.includes(',')) {
+    const parts = val.split(',').map((s) => s.trim()).filter(Boolean);
+    if (parts.length >= 2 && !Number.isNaN(parseFloat(parts[0])) && !Number.isNaN(parseFloat(parts[1]))) {
+      latInput.value = parts[0];
+      lonInput.value = parts[1];
+    }
+  }
+});
+
 coordGoBtn.addEventListener('click', () => {
-  const la = parseFloat(latInput.value);
-  const lo = parseFloat(lonInput.value);
+  // Also handle combined "lat, lon" left in latInput
+  let laStr = latInput.value.trim();
+  let loStr = lonInput.value.trim();
+  if (laStr.includes(',') && !loStr) {
+    const parts = laStr.split(',').map((s) => s.trim());
+    laStr = parts[0] || '';
+    loStr = parts[1] || '';
+    latInput.value = laStr;
+    lonInput.value = loStr;
+  }
+  const la = parseFloat(laStr);
+  const lo = parseFloat(loStr);
   if (Number.isNaN(la) || Number.isNaN(lo) || la < -85 || la > 85 || lo < -180 || lo > 180) {
     showToast('Enter valid decimal lat / lon');
     return;
   }
   stopGpsWatch();
-  setLocation(la, lo, 'Manual Point', 'custom', null);
+  lastAutoPromptTileId = null; // allow fresh download prompt if this manual area isn't cached yet
   closeSheet();
+  setLocation(la, lo, 'Manual Point', 'custom', null);
 });
 
 fovSlider.addEventListener('input', () => {
