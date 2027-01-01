@@ -1,9 +1,10 @@
 import { OfflineDatastore, getNetworkInfo, formatBytesMb, tileIdForLatLon } from './datastore.js';
 import { CompassController } from './compass.js';
 import { PanoramaRenderer, formatCardinal, formatDistance, CATEGORY_NAMES, featurePinId } from './renderer.js';
+import { TopDownMapRenderer } from './map-renderer.js';
 import { getCelestialPositions } from './celestial.js';
 import { PacksPageController } from './packs-ui.js';
-import { fetchLocalOsmPeaks, osmCellForLatLon } from './osm-enrich.js';
+import { fetchLocalOsmPeaks, osmCellForLatLon, fetchLocalOsmWater, waterCellForLatLon } from './osm-enrich.js';
 import {
   APP_VERSION,
   installGlobalErrorHooks,
@@ -152,6 +153,7 @@ const state = {
   minDistM: initialSettings.minDistM,
   maxDistM: initialSettings.maxDistM,
   compassActive: false,
+  viewMode: 'horizon', // 'horizon' | 'map'
   theme: initialSettings.theme,
   selectedPeak: null,
   lastCompute: null,
@@ -190,6 +192,9 @@ const searchBtn = document.getElementById('search-btn');
 const reliefBtn = document.getElementById('relief-btn');
 const themeBtn = document.getElementById('theme-btn');
 const aboutBtn = document.getElementById('about-btn');
+const viewModeBtn = document.getElementById('view-mode-btn');
+const mapOrientBtn = document.getElementById('map-orient-btn');
+const mapRecenterBtn = document.getElementById('map-recenter-btn');
 const locSummary = document.getElementById('location-summary');
 const locDot = document.getElementById('loc-dot');
 const locTitle = document.getElementById('loc-title');
@@ -291,6 +296,7 @@ const logsCloseBtn = document.getElementById('logs-close-btn');
 // Core modules
 const datastore = new OfflineDatastore();
 const renderer = new PanoramaRenderer(canvas);
+const mapRenderer = new TopDownMapRenderer(canvas);
 let worker = null;
 let workerReqId = 0;
 const workerPending = new Map();
@@ -537,6 +543,8 @@ function setShowHidden(show) {
 function syncSettingsControls() {
   document.documentElement.dataset.theme = state.theme;
   renderer.setTheme(state.theme);
+  mapRenderer.setTheme(state.theme);
+  if (state.viewMode === 'map') requestMapReliefRefresh(false);
   themeBtn.textContent = state.theme === 'dark' ? '☀' : '◐';
 
   reliefBtn.textContent = state.reliefMode === 'relative' ? 'Rel' : '1×';
@@ -785,6 +793,7 @@ function togglePinAlwaysLabel(id) {
 function selectPeak(peak) {
   state.selectedPeak = peak;
   renderer.setSelectedPeak(peak || null);
+  mapRenderer.setSelectedPeak(peak || null);
   if (!peak) {
     selectedCard.classList.add('hidden');
     return;
@@ -877,6 +886,103 @@ async function syncWorkerPeaksForCurrentLocation(force = false) {
 // Automatic tiny (~5–150 KB) OpenStreetMap enrichment for any 0.5° cell worldwide
 const osmInFlight = new Set();
 const osmFailedSession = new Set();
+const waterInFlight = new Set();
+const waterFailedSession = new Set();
+let mapReliefTimer = null;
+let mapReliefNonce = 0;
+
+async function refreshMapWaterLayer() {
+  if (!datastoreReady || !hasLocation()) return;
+  try {
+    const water = await datastore.getCachedWaterNear(state.lat, state.lon, 260);
+    mapRenderer.setWaterData(water);
+  } catch (err) {
+    console.warn('Map water layer load skipped:', err?.message || err);
+  }
+}
+
+async function maybeAutoFetchWaterForCurrentLocation() {
+  if (!datastoreReady || !hasLocation()) return;
+  const net = getNetworkInfo();
+  if (!net.online) return;
+  const lat = state.lat;
+  const lon = state.lon;
+
+  // Ensure global Natural Earth major rivers/lakes are cached offline once too
+  datastore.getGlobalWaterData().catch(() => {});
+
+  const cell = waterCellForLatLon(lat, lon);
+  if (waterInFlight.has(cell.key) || waterFailedSession.has(cell.key)) return;
+  if (await datastore.hasWaterCell(cell.key, 30)) return;
+
+  waterInFlight.add(cell.key);
+  try {
+    const res = await fetchLocalOsmWater(lat, lon);
+    await datastore.saveWaterCell(res.cell.key, res.cell.bbox, res.count, res.payload);
+    if (hasLocation() && waterCellForLatLon(state.lat, state.lon).key === cell.key) {
+      await refreshMapWaterLayer();
+    }
+  } catch (err) {
+    console.warn('Local OSM water enrichment skipped:', err?.message || err);
+    waterFailedSession.add(cell.key);
+  } finally {
+    waterInFlight.delete(cell.key);
+  }
+}
+
+async function requestMapReliefRefresh(force = false) {
+  if (state.viewMode !== 'map' || !datastoreReady || !hasLocation()) return;
+  if (!force && !mapRenderer.needsReliefRefresh()) return;
+  const params = mapRenderer.getRecommendedReliefParams();
+  if (!params) return;
+  const myNonce = ++mapReliefNonce;
+  try {
+    const { map } = await callWorker({
+      type: 'renderTopDownMap',
+      ...params,
+    });
+    if (myNonce !== mapReliefNonce) return;
+    mapRenderer.setReliefMap(map);
+  } catch (err) {
+    logWarn('MAP', `Relief raster skipped: ${err?.message || err}`);
+  }
+}
+
+function scheduleMapReliefRefresh(delayMs = 150) {
+  clearTimeout(mapReliefTimer);
+  mapReliefTimer = setTimeout(() => {
+    requestMapReliefRefresh(false);
+  }, delayMs);
+}
+
+function setViewMode(mode) {
+  const next = mode === 'map' ? 'map' : 'horizon';
+  if (state.viewMode === next) return;
+  state.viewMode = next;
+  logInfo('UI', `Switched view mode to ${next}`);
+
+  const isMap = next === 'map';
+  viewModeBtn.textContent = isMap ? 'Horizon' : 'Map';
+  viewModeBtn.classList.toggle('active', isMap);
+  reliefBtn.classList.toggle('hidden', isMap);
+  mapOrientBtn.classList.toggle('hidden', !isMap);
+  if (!isMap) {
+    mapRecenterBtn.classList.add('hidden');
+    if (state.selectedPeak && !state.compassActive) {
+      state.headingDeg = state.selectedPeak.azDeg;
+      state.pitchDeg = 0;
+    }
+  } else {
+    if (hasLocation()) {
+      if (mapRenderer.viewLat === null || mapRenderer.isFollowingUser) {
+        mapRenderer.centerOn(state.lat, state.lon, state.maxDistM);
+      }
+      refreshMapWaterLayer();
+      requestMapReliefRefresh(true);
+      maybeAutoFetchWaterForCurrentLocation();
+    }
+  }
+}
 
 async function maybeAutoFetchOsmForCurrentLocation() {
   if (!datastoreReady || !hasLocation()) return;
@@ -949,6 +1055,11 @@ async function recomputeHorizon(suppressSummaryToast = false) {
       state.maxDistM = result.autoMaxDistM;
     }
     renderer.setHorizonData(result);
+    mapRenderer.setHorizonData(result);
+    mapRenderer.clearReliefMap();
+    if (mapRenderer.isFollowingUser) {
+      mapRenderer.centerOn(state.lat, state.lon, state.maxDistM);
+    }
     updateDistanceUi();
     updateLocationHud();
 
@@ -967,8 +1078,13 @@ async function recomputeHorizon(suppressSummaryToast = false) {
       }
     } else {
       hideErrorBanner();
-      // Auto-enrich local landmarks from OpenStreetMap in the background (~5-150 KB, cached offline)
+      // Auto-enrich local landmarks & rivers/lakes from OpenStreetMap in the background (cached offline)
       maybeAutoFetchOsmForCurrentLocation();
+      maybeAutoFetchWaterForCurrentLocation();
+      if (state.viewMode === 'map') {
+        refreshMapWaterLayer();
+        requestMapReliefRefresh(true);
+      }
 
       if (!suppressSummaryToast && !(state.locationSource === 'gps' && state.gpsAccuracyM >= 250)) {
         const { visible, hidden } = rc;
@@ -1562,7 +1678,7 @@ sheetCopyBtn.addEventListener('click', () => {
   sheetCoordsMenu.classList.add('hidden');
 });
 
-// Touch & mouse gestures
+// Touch & mouse gestures (Horizon pan/FOV vs Top-Down Map pan/pinch-zoom)
 let activePointers = new Map();
 let dragStart = null;
 let pinchStart = null;
@@ -1577,6 +1693,8 @@ canvas.addEventListener('pointerdown', (e) => {
     dragStart = {
       x: e.clientX,
       y: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
       heading: state.headingDeg,
       pitch: state.pitchDeg,
       calOffset: compass.calibrationOffsetDeg,
@@ -1585,6 +1703,9 @@ canvas.addEventListener('pointerdown', (e) => {
     const pts = [...activePointers.values()];
     pinchStart = {
       dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+      lastDist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+      lastMidX: (pts[0].x + pts[1].x) * 0.5,
+      lastMidY: (pts[0].y + pts[1].y) * 0.5,
       fov: state.fovDeg,
     };
     dragStart = null;
@@ -1598,11 +1719,23 @@ canvas.addEventListener('pointermove', (e) => {
   if (activePointers.size === 2 && pinchStart) {
     const pts = [...activePointers.values()];
     const curDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    const midX = (pts[0].x + pts[1].x) * 0.5;
+    const midY = (pts[0].y + pts[1].y) * 0.5;
     if (curDist > 10) {
-      const ratio = pinchStart.dist / curDist;
-      state.fovDeg = Math.max(28, Math.min(110, pinchStart.fov * ratio));
-      fovSlider.value = String(Math.round(state.fovDeg));
-      fovVal.textContent = `${Math.round(state.fovDeg)}°`;
+      if (state.viewMode === 'map') {
+        const stepRatio = pinchStart.lastDist / curDist;
+        mapRenderer.zoomByFactor(stepRatio, midX, midY, state.headingDeg);
+        mapRenderer.panByScreenDelta(midX - pinchStart.lastMidX, midY - pinchStart.lastMidY, state.headingDeg);
+        pinchStart.lastDist = curDist;
+        pinchStart.lastMidX = midX;
+        pinchStart.lastMidY = midY;
+        scheduleMapReliefRefresh(140);
+      } else {
+        const ratio = pinchStart.dist / curDist;
+        state.fovDeg = Math.max(28, Math.min(110, pinchStart.fov * ratio));
+        fovSlider.value = String(Math.round(state.fovDeg));
+        fovVal.textContent = `${Math.round(state.fovDeg)}°`;
+      }
       movedDuringPointer = true;
     }
     return;
@@ -1611,8 +1744,17 @@ canvas.addEventListener('pointermove', (e) => {
   if (activePointers.size === 1 && dragStart) {
     const dx = e.clientX - dragStart.x;
     const dy = e.clientY - dragStart.y;
-    if (!movedDuringPointer && Math.hypot(dx, dy) <= 14) return;
+    const threshold = state.viewMode === 'map' ? 8 : 14;
+    if (!movedDuringPointer && Math.hypot(dx, dy) <= threshold) return;
     movedDuringPointer = true;
+
+    if (state.viewMode === 'map') {
+      mapRenderer.panByScreenDelta(e.clientX - dragStart.lastX, e.clientY - dragStart.lastY, state.headingDeg);
+      dragStart.lastX = e.clientX;
+      dragStart.lastY = e.clientY;
+      scheduleMapReliefRefresh(140);
+      return;
+    }
 
     const degPerPx = state.fovDeg / Math.max(200, canvas.clientWidth);
     if (state.compassActive) {
@@ -1631,8 +1773,13 @@ canvas.addEventListener('pointerup', (e) => {
   activePointers.delete(e.pointerId);
   if (activePointers.size === 0) {
     if (!movedDuringPointer) {
-      const hit = renderer.hitTest(e.clientX, e.clientY);
+      const hit =
+        state.viewMode === 'map'
+          ? mapRenderer.hitTest(e.clientX, e.clientY)
+          : renderer.hitTest(e.clientX, e.clientY);
       selectPeak(hit);
+    } else if (state.viewMode === 'map') {
+      scheduleMapReliefRefresh(80);
     } else if (state.compassActive || pinchStart) {
       saveSettings();
     }
@@ -1651,6 +1798,11 @@ canvas.addEventListener(
   'wheel',
   (e) => {
     e.preventDefault();
+    if (state.viewMode === 'map') {
+      mapRenderer.zoomByFactor(e.deltaY > 0 ? 1.15 : 0.87, e.clientX, e.clientY, state.headingDeg);
+      scheduleMapReliefRefresh(140);
+      return;
+    }
     state.fovDeg = Math.max(28, Math.min(110, state.fovDeg + Math.sign(e.deltaY) * 4));
     fovSlider.value = String(Math.round(state.fovDeg));
     fovVal.textContent = `${Math.round(state.fovDeg)}°`;
@@ -1673,7 +1825,10 @@ function closeSearchSheet() {
 
 function jumpToFeature(peak) {
   closeSearchSheet();
-  if (!state.compassActive) {
+  if (state.viewMode === 'map' && hasLocation()) {
+    mapRenderer.focusOnPair(state.lat, state.lon, peak.lat, peak.lon);
+    scheduleMapReliefRefresh(60);
+  } else if (!state.compassActive) {
     state.headingDeg = peak.azDeg;
     state.pitchDeg = 0;
   } else {
@@ -1861,8 +2016,29 @@ themeBtn.addEventListener('click', () => {
   state.theme = state.theme === 'light' ? 'dark' : 'light';
   document.documentElement.dataset.theme = state.theme;
   renderer.setTheme(state.theme);
+  mapRenderer.setTheme(state.theme);
   themeBtn.textContent = state.theme === 'dark' ? '☀' : '◐';
   saveSettings();
+  if (state.viewMode === 'map') requestMapReliefRefresh(true);
+});
+
+viewModeBtn.addEventListener('click', () => {
+  setViewMode(state.viewMode === 'map' ? 'horizon' : 'map');
+});
+
+mapOrientBtn.addEventListener('click', () => {
+  mapRenderer.rotationMode = mapRenderer.rotationMode === 'north' ? 'heading' : 'north';
+  const isHeading = mapRenderer.rotationMode === 'heading';
+  mapOrientBtn.textContent = isHeading ? '⇧ Head' : 'N↑';
+  mapOrientBtn.classList.toggle('active', isHeading);
+  showToast(isHeading ? 'Map rotated to phone heading' : 'Map locked North-up');
+});
+
+mapRecenterBtn.addEventListener('click', () => {
+  if (!hasLocation()) return;
+  mapRenderer.centerOn(state.lat, state.lon, state.maxDistM);
+  mapRecenterBtn.classList.add('hidden');
+  requestMapReliefRefresh(false);
 });
 
 // Allow pasting "15.0069900, 74.0286060" directly into the Latitude box (auto-splits lat & lon!)
@@ -2056,22 +2232,43 @@ function getLiveCelestial() {
 
 function renderLoop() {
   updateHudReadouts();
-  renderer.render({
-    headingDeg: state.headingDeg,
-    pitchDeg: state.pitchDeg,
-    fovDeg: state.fovDeg,
-    reliefMode: state.reliefMode,
-    minDistM: state.minDistM,
-    maxDistM: state.maxDistM,
-    distUnit: state.distUnit,
-    showHidden: state.showHidden,
-    pinnedMap,
-    celestial: getLiveCelestial(),
-  });
+  if (state.viewMode === 'map') {
+    mapRecenterBtn.classList.toggle('hidden', mapRenderer.isFollowingUser || !hasLocation());
+    mapRenderer.render({
+      obsLat: state.lat,
+      obsLon: state.lon,
+      gpsAccuracyM: state.gpsAccuracyM,
+      headingDeg: state.headingDeg,
+      fovDeg: state.fovDeg,
+      minDistM: state.minDistM,
+      maxDistM: state.maxDistM,
+      distUnit: state.distUnit,
+      showHidden: state.showHidden,
+      pinnedMap,
+      celestial: getLiveCelestial(),
+    });
+  } else {
+    renderer.render({
+      headingDeg: state.headingDeg,
+      pitchDeg: state.pitchDeg,
+      fovDeg: state.fovDeg,
+      reliefMode: state.reliefMode,
+      minDistM: state.minDistM,
+      maxDistM: state.maxDistM,
+      distUnit: state.distUnit,
+      showHidden: state.showHidden,
+      pinnedMap,
+      celestial: getLiveCelestial(),
+    });
+  }
   requestAnimationFrame(renderLoop);
 }
 
-window.addEventListener('resize', () => renderer.resize());
+window.addEventListener('resize', () => {
+  renderer.resize();
+  mapRenderer.resize();
+  if (state.viewMode === 'map') scheduleMapReliefRefresh(120);
+});
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker

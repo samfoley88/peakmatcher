@@ -259,3 +259,160 @@ export async function fetchLocalOsmPeaks(lat, lon) {
   }
   throw lastErr || new Error('OpenStreetMap Overpass unavailable');
 }
+
+// --- Local OpenStreetMap Named Rivers & Lakes/Reservoirs (simplified polylines cached offline) ---
+
+export function waterCellForLatLon(lat, lon) {
+  const cLat = Math.floor(lat * 2) / 2;
+  const cLon = Math.floor(lon * 2) / 2;
+  const key = `water:${cLat.toFixed(1)}_${cLon.toFixed(1)}`;
+  const minLat = Math.max(-85, +(cLat - 0.08).toFixed(2));
+  const maxLat = Math.min(85, +(cLat + 0.58).toFixed(2));
+  const minLon = Math.max(-180, +(cLon - 0.08).toFixed(2));
+  const maxLon = Math.min(180, +(cLon + 0.58).toFixed(2));
+  return { key, cLat, cLon, bbox: [minLat, minLon, maxLat, maxLon] };
+}
+
+function ptSegDist2(p, a, b) {
+  const dx = b.lon - a.lon;
+  const dy = b.lat - a.lat;
+  const len2 = dx * dx + dy * dy;
+  if (len2 < 1e-12) return (p.lon - a.lon) ** 2 + (p.lat - a.lat) ** 2;
+  let t = ((p.lon - a.lon) * dx + (p.lat - a.lat) * dy) / len2;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const px = a.lon + t * dx;
+  const py = a.lat + t * dy;
+  return (p.lon - px) ** 2 + (p.lat - py) ** 2;
+}
+
+function simplifyGeom(geom, tolDeg = 0.0007) {
+  const n = geom.length;
+  if (n <= 2) return geom;
+  const tol2 = tolDeg * tolDeg;
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  const stack = [[0, n - 1]];
+  while (stack.length > 0) {
+    const [first, last] = stack.pop();
+    let maxD2 = 0;
+    let idx = -1;
+    for (let i = first + 1; i < last; i++) {
+      const d2 = ptSegDist2(geom[i], geom[first], geom[last]);
+      if (d2 > maxD2) {
+        maxD2 = d2;
+        idx = i;
+      }
+    }
+    if (maxD2 > tol2 && idx > first) {
+      keep[idx] = 1;
+      stack.push([first, idx], [idx, last]);
+    }
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) out.push(geom[i]);
+  }
+  return out;
+}
+
+function packGeomFeature(name, geom, tolDeg, minPts) {
+  if (!Array.isArray(geom) || geom.length < minPts) return null;
+  const simp = simplifyGeom(geom, tolDeg);
+  if (simp.length < minPts) return null;
+  let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+  const coords = new Array(simp.length * 2);
+  for (let i = 0; i < simp.length; i++) {
+    const la = Math.round(simp[i].lat * 10000) / 10000;
+    const lo = Math.round(simp[i].lon * 10000) / 10000;
+    if (la < minLat) minLat = la;
+    if (la > maxLat) maxLat = la;
+    if (lo < minLon) minLon = lo;
+    if (lo > maxLon) maxLon = lo;
+    coords[i * 2] = la;
+    coords[i * 2 + 1] = lo;
+  }
+  return [name, [minLat, minLon, maxLat, maxLon], coords];
+}
+
+export async function fetchLocalOsmWater(lat, lon) {
+  const cell = waterCellForLatLon(lat, lon);
+  const [s, w, n, e] = cell.bbox;
+  const box = `${s},${w},${n},${e}`;
+
+  const query =
+    `[out:json][timeout:14][maxsize:4194304];` +
+    `(way["waterway"="river"]["name"](${box}););out tags geom 420;` +
+    `(way["natural"="water"]["name"](${box});way["water"="reservoir"](${box}););out tags geom 140;`;
+
+  let lastErr = null;
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    const t0 = performance.now();
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 14000) : null;
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          Accept: 'application/json',
+        },
+        body: 'data=' + encodeURIComponent(query),
+        signal: ctrl?.signal,
+      });
+      if (timer) clearTimeout(timer);
+      if (!resp.ok) {
+        lastErr = new Error(`Overpass water HTTP ${resp.status}`);
+        logWarn('WATER', `${cell.key} failed on ${endpoint}: HTTP ${resp.status}`);
+        continue;
+      }
+      const data = await resp.json();
+      const rawEls = Array.isArray(data?.elements) ? data.elements : [];
+
+      const rivers = [];
+      const lakes = [];
+      const seenIds = new Set();
+
+      for (let i = 0; i < rawEls.length; i++) {
+        const el = rawEls[i];
+        if (!el || seenIds.has(el.id) || !Array.isArray(el.geometry)) continue;
+        seenIds.add(el.id);
+        const t = el.tags || {};
+        const name = (t['name:en'] || t.name || '').trim();
+        if (t.waterway === 'river') {
+          const packed = packGeomFeature(name, el.geometry, 0.00075, 2);
+          if (packed) rivers.push(packed);
+        } else if (t.natural === 'water' || t.water === 'reservoir') {
+          // Skip tiny garden ponds (< ~120m across)
+          const packed = packGeomFeature(name, el.geometry, 0.00055, 4);
+          if (packed) {
+            const b = packed[1];
+            if (b[2] - b[0] >= 0.0012 || b[3] - b[1] >= 0.0018) {
+              lakes.push(packed);
+            }
+          }
+        }
+      }
+
+      const payload = {
+        schema: 'peakmatcher-water-v1',
+        cell: cell.key,
+        bbox: cell.bbox,
+        rivers,
+        lakes,
+      };
+      const approxKb = Math.round(JSON.stringify(payload).length / 1024);
+      logInfo(
+        'WATER',
+        `Cached ${cell.key}: ${rivers.length} river segments, ${lakes.length} lakes (~${approxKb} KB, ${Math.round(performance.now() - t0)}ms)`
+      );
+      return { cell, count: rivers.length + lakes.length, payload };
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      lastErr = err;
+      logWarn('WATER', `${cell.key} error on ${endpoint}: ${err?.message || err}`);
+    }
+  }
+  throw lastErr || new Error('OpenStreetMap water Overpass unavailable');
+}

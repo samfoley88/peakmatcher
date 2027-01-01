@@ -1029,6 +1029,7 @@ export class OfflineDatastore {
     await idbDelete(this.db, 'meta', 'packVersions');
     await idbDelete(this.db, 'meta', 'peaksVersion');
     await idbDelete(this.db, 'meta', 'osmCells');
+    await idbDelete(this.db, 'meta', 'waterCells');
   }
 
   async hasOsmCell(cellKey, maxAgeDays = 30) {
@@ -1049,13 +1050,73 @@ export class OfflineDatastore {
     await idbPut(this.db, 'meta', 'osmCells', cells);
   }
 
+  // Global Natural Earth rivers & lakes (fetched lazily once, cached permanently in IndexedDB)
+  async getGlobalWaterData() {
+    if (this._globalWaterCache) return this._globalWaterCache;
+    if (!this.db) return null;
+    const cached = await idbGet(this.db, 'meta', 'waterGlobal');
+    if (cached && Array.isArray(cached.rivers)) {
+      this._globalWaterCache = cached;
+      return cached;
+    }
+    try {
+      const resp = await fetchWithRetry('./data/water-global.json.gz', { cache: 'default' }, 1);
+      const obj = await gunzipJsonResponse(resp);
+      if (obj && Array.isArray(obj.rivers)) {
+        await idbPut(this.db, 'meta', 'waterGlobal', obj);
+        this._globalWaterCache = obj;
+        logInfo('WATER', `Cached global water layer (${obj.rivers.length} rivers, ${obj.lakes?.length || 0} lakes)`);
+        return obj;
+      }
+    } catch (err) {
+      logWarn('WATER', `Global water layer fetch skipped: ${err?.message || err}`);
+    }
+    return null;
+  }
+
+  async hasWaterCell(cellKey, maxAgeDays = 30) {
+    if (!this.db) return false;
+    const cells = (await idbGet(this.db, 'meta', 'waterCells')) || {};
+    const entry = cells[cellKey];
+    if (!entry) return false;
+    const exists = Boolean(await idbGet(this.db, 'meta', cellKey));
+    if (!exists) return false;
+    return Date.now() - (entry.savedAt || 0) < maxAgeDays * 86400000;
+  }
+
+  async saveWaterCell(cellKey, bbox, count, payload) {
+    if (!this.db) return;
+    await idbPut(this.db, 'meta', cellKey, payload);
+    const cells = (await idbGet(this.db, 'meta', 'waterCells')) || {};
+    cells[cellKey] = { bbox, count, savedAt: Date.now() };
+    await idbPut(this.db, 'meta', 'waterCells', cells);
+  }
+
+  async getCachedWaterNear(lat, lon, maxRangeKm = 260) {
+    if (!this.db) return { global: null, local: [] };
+    const global = await this.getGlobalWaterData();
+    const waterCells = (await idbGet(this.db, 'meta', 'waterCells')) || {};
+    const local = [];
+    for (const [cellKey, info] of Object.entries(waterCells)) {
+      const b = info?.bbox;
+      if (!b || distToBoxKm(lat, lon, b[0], b[2], b[1], b[3]) <= maxRangeKm) {
+        const obj = await idbGet(this.db, 'meta', cellKey);
+        if (obj && (Array.isArray(obj.rivers) || Array.isArray(obj.lakes))) {
+          local.push(obj);
+        }
+      }
+    }
+    return { global, local };
+  }
+
   async getDiagnostics() {
     if (!this.db) {
-      return { catalogVersion: '', cachedBytes: 0, persisted: false, tileIds: [], installedPacks: [], osmCells: [] };
+      return { catalogVersion: '', cachedBytes: 0, persisted: false, tileIds: [], installedPacks: [], osmCells: [], waterCells: [] };
     }
     const inst = await this.getInstalledState();
     const sum = await this.getCacheSummary();
     const osmMap = (await idbGet(this.db, 'meta', 'osmCells')) || {};
+    const waterMap = (await idbGet(this.db, 'meta', 'waterCells')) || {};
     const installedPacks = [];
     for (const lp of this.leafPacks) {
       if (inst.peakKeys.has(lp.id)) {
@@ -1064,6 +1125,7 @@ export class OfflineDatastore {
       }
     }
     const osmCells = Object.entries(osmMap).map(([k, v]) => `${k}(${v?.count ?? '?'})`);
+    const waterCells = Object.entries(waterMap).map(([k, v]) => `${k}(${v?.count ?? '?'})`);
     return {
       catalogVersion: sum.catalogVersion,
       cachedBytes: sum.cachedBytes,
@@ -1071,6 +1133,7 @@ export class OfflineDatastore {
       tileIds: [...inst.demSet].sort(),
       installedPacks,
       osmCells,
+      waterCells,
     };
   }
 

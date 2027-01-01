@@ -2,7 +2,7 @@
 // Keeps an in-memory ring buffer (300 entries) + small localStorage tail (60 entries across reloads)
 // and builds a single plain-text report ready for one-tap clipboard copy.
 
-export const APP_VERSION = 'v27';
+export const APP_VERSION = 'v28';
 
 const LOG_STORAGE_KEY = 'peakmatcher-logs-v1';
 const MAX_MEM_ENTRIES = 300;
@@ -213,7 +213,7 @@ export async function buildDiagnosticReport({
     : 'n/a';
 
   const settingsLine = state
-    ? `unit=${state.distUnit} | los=${state.showHidden ? 'showHidden' : 'visibleOnly'} | autoRange=${state.autoRange} | min=${state.minDistM}m | max=${Math.round(state.maxDistM)}m | fov=${Math.round(state.fovDeg)}° | eye=+${state.eyeHeightM}m | relief=${state.reliefMode} | theme=${state.theme} | pins=${pinnedCount}`
+    ? `view=${state.viewMode || 'horizon'} | unit=${state.distUnit} | los=${state.showHidden ? 'showHidden' : 'visibleOnly'} | autoRange=${state.autoRange} | min=${state.minDistM}m | max=${Math.round(state.maxDistM)}m | fov=${Math.round(state.fovDeg)}° | eye=+${state.eyeHeightM}m | relief=${state.reliefMode} | theme=${state.theme} | pins=${pinnedCount}`
     : 'n/a';
 
   const dsLines = [];
@@ -232,6 +232,11 @@ export async function buildDiagnosticReport({
     dsLines.push(
       `OSM Cells (${dsDiag.osmCells.length}): ${dsDiag.osmCells.join(', ') || 'none'}`
     );
+    if (Array.isArray(dsDiag.waterCells)) {
+      dsLines.push(
+        `Water Cells (${dsDiag.waterCells.length}): ${dsDiag.waterCells.join(', ') || 'none'}`
+      );
+    }
   } else {
     dsLines.push('Datastore: unavailable');
   }

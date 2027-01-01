@@ -1,4 +1,4 @@
-const CACHE_NAME = 'peakmatcher-shell-v27';
+const CACHE_NAME = 'peakmatcher-shell-v28';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -15,6 +15,7 @@ const SHELL_ASSETS = [
   './src/osm-enrich.js',
   './src/compass.js',
   './src/renderer.js',
+  './src/map-renderer.js',
   './src/celestial.js',
   './src/horizon-worker.js',
 ];

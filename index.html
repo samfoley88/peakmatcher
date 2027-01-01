@@ -60,6 +60,12 @@
 
     <!-- Bottom floating HUD -->
     <footer class="hud-bottom">
+      <div class="view-controls-row">
+        <button id="map-recenter-btn" class="pill hidden" type="button" title="Centre map on your location">⌖ Centre</button>
+        <button id="map-orient-btn" class="pill hidden" type="button" title="Toggle North-up vs Heading-up map">N↑</button>
+        <button id="view-mode-btn" class="pill" type="button" title="Toggle between 2D Horizon and Top-Down Relief Map">Map</button>
+      </div>
+
       <div id="selected-card" class="selected-card hidden">
         <div class="selected-head">
           <div>
@@ -217,7 +223,7 @@
 
         <p class="attribution">
           Elevation: AWS Open Data Terrain Tiles (30m SRTM / ALOS / GMTED).<br />
-          Features: © OpenStreetMap contributors (ODbL) &amp; GeoNames (CC BY 4.0).<br />
+          Features &amp; Water: © OpenStreetMap contributors (ODbL), GeoNames (CC BY 4.0) &amp; Natural Earth (Public Domain).<br />
           Tip: Align the Sun ☀ or Moon ☾ on the compass ribbon by dragging left/right while Compass is on.
         </p>
       </div>

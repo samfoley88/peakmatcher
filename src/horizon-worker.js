@@ -621,7 +621,180 @@ self.onmessage = async (e) => {
       self.postMessage({ id: msg.id, ok: true, result }, transfers);
       return;
     }
+
+    if (msg.type === 'renderTopDownMap') {
+      const mapRes = renderTopDownReliefMap(
+        msg.centerLat,
+        msg.centerLon,
+        msg.radiusM ?? 25000,
+        msg.sizePx ?? 512,
+        msg.theme === 'dark' ? 'dark' : 'light'
+      );
+      self.postMessage({ id: msg.id, ok: true, map: mapRes }, [mapRes.rgbaBuffer]);
+      return;
+    }
   } catch (err) {
     self.postMessage({ id: msg.id, ok: false, error: err?.message || String(err) });
   }
 };
+
+// Renders a minimalist offline shaded-relief + sea + coastline + contour RGBA map directly from cached DEM tiles
+function renderTopDownReliefMap(centerLat, centerLon, radiusM, sizePx, theme) {
+  const t0 = performance.now();
+  const S = Math.max(128, Math.min(768, sizePx | 0));
+  const R = Math.max(1000, Math.min(320000, radiusM));
+  const mPerDegLat = 111320.0;
+  const mPerDegLon = 111320.0 * Math.max(0.15, Math.cos(centerLat * DEG));
+  const spanM = R * 2.0;
+  const stepM = spanM / S;
+
+  // Adaptive contour interval for clean readable topography at every zoom
+  const contourStep =
+    R <= 5500 ? 25
+      : R <= 16000 ? 50
+      : R <= 48000 ? 100
+      : R <= 130000 ? 250
+      : 500;
+  const majorContourStep = contourStep * 5;
+
+  // Sample (S+1)x(S+1) elevation + coverage grid once so hillshade, coastlines, and contours share lookups
+  const gw = S + 1;
+  const elevGrid = new Float32Array(gw * gw);
+  const covGrid = new Uint8Array(gw * gw);
+  let maxLandEle = 100;
+
+  for (let y = 0; y < gw; y++) {
+    const dyM = (0.5 - y / S) * spanM;
+    const lat = centerLat + dyM / mPerDegLat;
+    const row = y * gw;
+    for (let x = 0; x < gw; x++) {
+      const dxM = (x / S - 0.5) * spanM;
+      const lon = centerLon + dxM / mPerDegLon;
+      const idx = row + x;
+      if (hasDemCoverage(lat, lon)) {
+        covGrid[idx] = 1;
+        const e = sampleDem(lat, lon);
+        elevGrid[idx] = e;
+        if (e > maxLandEle) maxLandEle = e;
+      } else {
+        covGrid[idx] = 0;
+        elevGrid[idx] = -1;
+      }
+    }
+  }
+
+  const rgba = new Uint8ClampedArray(S * S * 4);
+  const dark = theme === 'dark';
+
+  // Palette constants
+  const uncovR = dark ? 15 : 237, uncovG = dark ? 20 : 235, uncovB = dark ? 26 : 229;
+  const seaR = dark ? 21 : 204, seaG = dark ? 36 : 221, seaB = dark ? 52 : 235;
+  const coastR = dark ? 79 : 107, coastG = dark ? 112 : 134, coastB = dark ? 142 : 158;
+
+  // Effective vertical exaggeration so gentle coastal hills & giant ranges both pop crisply
+  const zFactor = Math.max(1.2, Math.min(4.8, stepM / 36.0));
+  const inv2Step = 1.0 / Math.max(30.0, stepM);
+  const normMax = Math.max(250, Math.min(4500, maxLandEle));
+
+  // NW directional sun unit vector (-0.60, +0.60, +0.53)
+  const lx = -0.60, ly = 0.60, lz = 0.53;
+
+  for (let y = 0; y < S; y++) {
+    const r0 = y * gw;
+    const r1 = r0 + gw;
+    const outRow = y * S * 4;
+
+    for (let x = 0; x < S; x++) {
+      const i00 = r0 + x;
+      const p = outRow + x * 4;
+
+      if (!covGrid[i00]) {
+        // Subtle dotted-grid hint outside downloaded DEM bounds
+        const hatch = ((x + y) & 15) === 0 ? (dark ? 5 : -6) : 0;
+        rgba[p] = uncovR + hatch;
+        rgba[p + 1] = uncovG + hatch;
+        rgba[p + 2] = uncovB + hatch;
+        rgba[p + 3] = 255;
+        continue;
+      }
+
+      const e = elevGrid[i00];
+      const eR = covGrid[i00 + 1] ? elevGrid[i00 + 1] : e;
+      const eD = covGrid[r1 + x] ? elevGrid[r1 + x] : e;
+
+      if (e <= 0.4) {
+        // Sea / ocean / tidal estuary — check if bordering land for crisp coastline stroke
+        const eL = x > 0 && covGrid[i00 - 1] ? elevGrid[i00 - 1] : e;
+        const eU = y > 0 && covGrid[i00 - gw] ? elevGrid[i00 - gw] : e;
+        if (eR > 0.4 || eD > 0.4 || eL > 0.4 || eU > 0.4) {
+          rgba[p] = coastR;
+          rgba[p + 1] = coastG;
+          rgba[p + 2] = coastB;
+        } else {
+          rgba[p] = seaR;
+          rgba[p + 1] = seaG;
+          rgba[p + 2] = seaB;
+        }
+        rgba[p + 3] = 255;
+        continue;
+      }
+
+      // Hillshade from local slope
+      const dzdx = (eR - e) * inv2Step * zFactor;
+      const dzdy = (e - eD) * inv2Step * zFactor; // +y is South, so North slope is (e - eD)
+      const invLen = 1.0 / Math.sqrt(dzdx * dzdx + dzdy * dzdy + 1.0);
+      const shade = (-dzdx * lx - dzdy * ly + lz) * invLen; // ~0.15 .. 1.0
+      const lum = Math.max(0.74, Math.min(1.16, 0.78 + shade * 0.42));
+
+      // Subtle minimalist hypsometric tint from lowland to summit
+      const hFrac = Math.min(1.0, Math.sqrt(e / normMax));
+      let br, bg, bb;
+      if (!dark) {
+        // Warm parchment-sage lowlands -> soft slate-stone uplands -> crisp pale summits
+        br = 236 - hFrac * 24;
+        bg = 237 - hFrac * 26;
+        bb = 228 - hFrac * 18;
+      } else {
+        // Deep charcoal lowlands -> cool slate ridges -> silver summits
+        br = 27 + hFrac * 42;
+        bg = 35 + hFrac * 48;
+        bb = 45 + hFrac * 56;
+      }
+
+      let rr = br * lum;
+      let gg = bg * lum;
+      let bb2 = bb * lum;
+
+      // Crisp contour lines (minor + index every 5th interval)
+      const b0 = Math.floor(e / contourStep);
+      const bR = eR > 0.4 ? Math.floor(eR / contourStep) : b0;
+      const bD = eD > 0.4 ? Math.floor(eD / contourStep) : b0;
+      if (b0 !== bR || b0 !== bD) {
+        const hiBand = Math.max(b0, bR, bD);
+        const isMajor = hiBand % 5 === 0;
+        const delta = dark ? (isMajor ? 26 : 12) : (isMajor ? -34 : -15);
+        rr += delta;
+        gg += delta;
+        bb2 += delta;
+      }
+
+      rgba[p] = rr < 0 ? 0 : rr > 255 ? 255 : rr | 0;
+      rgba[p + 1] = gg < 0 ? 0 : gg > 255 ? 255 : gg | 0;
+      rgba[p + 2] = bb2 < 0 ? 0 : bb2 > 255 ? 255 : bb2 | 0;
+      rgba[p + 3] = 255;
+    }
+  }
+
+  return {
+    rgbaBuffer: rgba.buffer,
+    sizePx: S,
+    centerLat,
+    centerLon,
+    radiusM: R,
+    contourStep,
+    majorContourStep,
+    maxLandEle: Math.round(maxLandEle),
+    theme,
+    elapsedMs: Math.round(performance.now() - t0),
+  };
+}
