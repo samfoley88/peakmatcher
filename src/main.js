@@ -3,7 +3,18 @@ import { CompassController } from './compass.js';
 import { PanoramaRenderer, formatCardinal, formatDistance, CATEGORY_NAMES, featurePinId } from './renderer.js';
 import { getCelestialPositions } from './celestial.js';
 import { PacksPageController } from './packs-ui.js';
-import { fetchLocalOsmPeaks, osmCellForLatLon, isPreEnrichedOsmArea } from './osm-enrich.js';
+import { fetchLocalOsmPeaks, osmCellForLatLon } from './osm-enrich.js';
+import {
+  APP_VERSION,
+  installGlobalErrorHooks,
+  logInfo,
+  logWarn,
+  logError,
+  getLogCount,
+  buildDiagnosticReport,
+} from './logger.js';
+
+installGlobalErrorHooks();
 
 const M_PER_MILE = 1609.344;
 const MAX_RANGE_M = 300000;
@@ -16,9 +27,6 @@ const LEGACY_KEYS = ['peakmatcher-settings-v2', 'peakmatcher-settings-v1'];
 const PINS_KEY = 'peakmatcher-pins-v1';
 const LAST_GPS_KEY = 'peakmatcher-last-gps-v1';
 const ABOUT_SEEN_KEY = 'peakmatcher-about-seen-v1';
-
-// Fallback starting point before first-ever GPS lock completes (Plymouth Sound)
-const FALLBACK_COORDS = { lat: 50.3646, lon: -4.1422, name: 'Waiting for GPS…' };
 
 const DEFAULT_SETTINGS = {
   distUnit: 'km',
@@ -127,10 +135,10 @@ const initialSettings = loadSettings();
 const savedGps = loadLastGps();
 
 const state = {
-  lat: savedGps ? savedGps.lat : FALLBACK_COORDS.lat,
-  lon: savedGps ? savedGps.lon : FALLBACK_COORDS.lon,
-  locationName: savedGps ? 'Last GPS' : FALLBACK_COORDS.name,
-  locationSource: savedGps ? 'gps' : 'fallback',
+  lat: savedGps ? savedGps.lat : null,
+  lon: savedGps ? savedGps.lon : null,
+  locationName: savedGps ? 'Last GPS' : 'Waiting for GPS…',
+  locationSource: savedGps ? 'gps' : 'none',
   gpsAccuracyM: savedGps?.accuracyM ?? null,
   eyeHeightM: initialSettings.eyeHeightM,
   headingDeg: 180,
@@ -147,6 +155,10 @@ const state = {
   selectedPeak: null,
   lastCompute: null,
 };
+
+function hasLocation() {
+  return typeof state.lat === 'number' && typeof state.lon === 'number' && Number.isFinite(state.lat) && Number.isFinite(state.lon);
+}
 
 function saveSettings() {
   try {
@@ -237,6 +249,7 @@ const eyeSlider = document.getElementById('eye-slider');
 const eyeVal = document.getElementById('eye-val');
 const resetSettingsBtn = document.getElementById('reset-settings-btn');
 const sheetAboutBtn = document.getElementById('sheet-about-btn');
+const copyLogsBtn = document.getElementById('copy-logs-btn');
 const installAppBtn = document.getElementById('install-app-btn');
 const netBadge = document.getElementById('net-badge');
 const storageBadge = document.getElementById('storage-badge');
@@ -257,6 +270,12 @@ const dlCancelBtn = document.getElementById('dl-cancel-btn');
 // Quick Intro / About modal
 const aboutModal = document.getElementById('about-modal');
 const aboutCloseBtn = document.getElementById('about-close-btn');
+
+// Fallback Manual Copy Logs modal
+const logsModal = document.getElementById('logs-modal');
+const logsTextarea = document.getElementById('logs-textarea');
+const logsCopyRetryBtn = document.getElementById('logs-copy-retry-btn');
+const logsCloseBtn = document.getElementById('logs-close-btn');
 
 // Core modules
 const datastore = new OfflineDatastore();
@@ -535,6 +554,13 @@ function updateLocationAccuracyFlags() {
 function updateLocationHud() {
   updateLocationAccuracyFlags();
   locTitle.textContent = state.locationName;
+  if (!hasLocation()) {
+    locSub.textContent = 'Allow GPS or tap to enter coordinates';
+    sheetCoordsBtn.classList.add('hidden');
+    sheetCoordsMenu.classList.add('hidden');
+    return;
+  }
+  sheetCoordsBtn.classList.remove('hidden');
   const elevPart = state.lastCompute ? `${state.lastCompute.obsEle}m` : '…';
   const { visible, hidden } = getRangeCounts();
   const countInRange = state.showHidden ? visible + hidden : visible;
@@ -675,7 +701,7 @@ let lastLoadedPeaksLat = null;
 let lastLoadedPeaksLon = null;
 
 async function syncWorkerPeaksForCurrentLocation(force = false) {
-  if (!datastoreReady) return;
+  if (!datastoreReady || !hasLocation()) return;
   const movedKm =
     lastLoadedPeaksLat === null
       ? Infinity
@@ -692,17 +718,16 @@ async function syncWorkerPeaksForCurrentLocation(force = false) {
   lastLoadedPeaksLon = state.lon;
 }
 
-// Automatic tiny (~5–150 KB) OpenStreetMap enrichment for any 0.5° cell outside pre-baked Devon/SW UK
+// Automatic tiny (~5–150 KB) OpenStreetMap enrichment for any 0.5° cell worldwide
 const osmInFlight = new Set();
 const osmFailedSession = new Set();
 
 async function maybeAutoFetchOsmForCurrentLocation() {
-  if (!datastoreReady) return;
+  if (!datastoreReady || !hasLocation()) return;
   const net = getNetworkInfo();
   if (!net.online) return;
   const lat = state.lat;
   const lon = state.lon;
-  if (isPreEnrichedOsmArea(lat, lon)) return;
 
   const cell = osmCellForLatLon(lat, lon);
   if (osmInFlight.has(cell.key) || osmFailedSession.has(cell.key)) return;
@@ -712,7 +737,7 @@ async function maybeAutoFetchOsmForCurrentLocation() {
   try {
     const res = await fetchLocalOsmPeaks(lat, lon);
     await datastore.saveOsmCell(res.cell.key, res.cell.bbox, res.count, res.buffer);
-    if (res.count > 0 && osmCellForLatLon(state.lat, state.lon).key === cell.key) {
+    if (res.count > 0 && hasLocation() && osmCellForLatLon(state.lat, state.lon).key === cell.key) {
       await syncWorkerPeaksForCurrentLocation(true);
       await recomputeHorizon(true);
       showToast(`Added ${res.count} local OpenStreetMap landmarks offline`);
@@ -727,6 +752,10 @@ async function maybeAutoFetchOsmForCurrentLocation() {
 
 async function recomputeHorizon(suppressSummaryToast = false) {
   const myNonce = ++computeNonce;
+  if (!hasLocation()) {
+    updateLocationHud();
+    return;
+  }
   compass.setLocation(state.lat, state.lon);
   updateLocationHud();
   if (!datastoreReady) return;
@@ -767,6 +796,12 @@ async function recomputeHorizon(suppressSummaryToast = false) {
     updateDistanceUi();
     updateLocationHud();
 
+    const rc = getRangeCounts();
+    logInfo(
+      'COMPUTE',
+      `lat=${state.lat.toFixed(4)} lon=${state.lon.toFixed(4)} cov=${result.inCoverage} ele=${result.obsEle}m tiles=${tileRequests.length} peaks=${result.peaks?.length ?? 0} inRange(vis=${rc.visible},hid=${rc.hidden}) ${result.elapsedMs}ms`
+    );
+
     if (!result.inCoverage) {
       const missingTid = tileIdForLatLon(state.lat, state.lon);
       showToast(`Terrain tile ${missingTid} not downloaded yet — tap Download to add this area`);
@@ -779,7 +814,7 @@ async function recomputeHorizon(suppressSummaryToast = false) {
       maybeAutoFetchOsmForCurrentLocation();
 
       if (!suppressSummaryToast && !(state.locationSource === 'gps' && state.gpsAccuracyM >= 250)) {
-        const { visible, hidden } = getRangeCounts();
+        const { visible, hidden } = rc;
         const rangeStr = formatDistance(state.maxDistM, state.distUnit);
         if (!state.showHidden && visible === 0 && hidden > 0) {
           showToast(
@@ -792,6 +827,7 @@ async function recomputeHorizon(suppressSummaryToast = false) {
       }
     }
   } catch (err) {
+    logError('COMPUTE', 'Horizon computation failed', err);
     console.error(err);
     showToast('Horizon error: ' + err.message);
   }
@@ -825,18 +861,21 @@ function stopGpsWatch() {
 
 function requestGpsLocation(silentStart = false) {
   if (!navigator.geolocation) {
+    logWarn('GPS', 'navigator.geolocation unavailable');
     if (!silentStart) showToast('Geolocation not supported by this browser');
     return;
   }
   stopGpsWatch();
+  logInfo('GPS', `Starting high-accuracy watch (silent=${silentStart})`);
   if (!silentStart) showToast('Acquiring GPS satellites… (up to 45s offline)', true);
 
   let gotFix = false;
   let bestAcc = Infinity;
 
   gpsWatchStopTimer = setTimeout(() => {
-    if (!gotFix && !silentStart) {
-      showToast('GPS timed out — step into clear sky or warm GPS in Maps');
+    if (!gotFix) {
+      logWarn('GPS', 'High-accuracy watch timed out after 45s with no fix');
+      if (!silentStart) showToast('GPS timed out — step into clear sky or warm GPS in Maps');
     }
     stopGpsWatch();
   }, 45000);
@@ -845,12 +884,13 @@ function requestGpsLocation(silentStart = false) {
     (pos) => {
       const { latitude, longitude, accuracy } = pos.coords;
       const acc = Math.round(accuracy || 0);
-      const movedM = gotFix
-        ? Math.hypot(
-            (latitude - state.lat) * 111320,
-            (longitude - state.lon) * 111320 * Math.cos((latitude * Math.PI) / 180)
-          )
-        : Infinity;
+      const movedM =
+        gotFix && hasLocation()
+          ? Math.hypot(
+              (latitude - state.lat) * 111320,
+              (longitude - state.lon) * 111320 * Math.cos((latitude * Math.PI) / 180)
+            )
+          : Infinity;
 
       if (!gotFix || (acc > 0 && acc < bestAcc * 0.7) || movedM > 25) {
         gotFix = true;
@@ -862,6 +902,7 @@ function requestGpsLocation(silentStart = false) {
           : isLow
             ? `GPS (±${acc}m)`
             : `My GPS (±${acc}m)`;
+        logInfo('GPS', `Fix accepted: ${latitude.toFixed(5)}, ${longitude.toFixed(5)} (±${acc}m)`);
         saveLastGps(latitude, longitude, acc);
         setLocation(latitude, longitude, label, 'gps', acc);
         if (awaitingStartupSuggestion) {
@@ -881,9 +922,13 @@ function requestGpsLocation(silentStart = false) {
       }
     },
     (err) => {
+      logWarn('GPS', `Watch error code=${err.code} (${err.message || 'unknown'})`);
       if (err.code === 1) {
         stopGpsWatch();
         if (!silentStart) showToast('Location blocked — check Chrome Site Settings → Location');
+        if (awaitingStartupSuggestion && !hasLocation()) {
+          maybeShowStartupSuggestion();
+        }
       } else if (err.code === 2) {
         if (!gotFix && !silentStart) {
           showToast('Waiting for GPS signal (check Android Location is on)…', true);
@@ -897,10 +942,13 @@ function requestGpsLocation(silentStart = false) {
               const { latitude, longitude, accuracy } = pos.coords;
               const acc = Math.round(accuracy || 0);
               const label = acc >= 250 ? `Approx GPS (±${acc}m)` : `My GPS (±${acc}m)`;
+              logInfo('GPS', `Fallback coarse fix: ${latitude.toFixed(5)}, ${longitude.toFixed(5)} (±${acc}m)`);
               saveLastGps(latitude, longitude, acc);
               setLocation(latitude, longitude, label, 'gps', acc);
+              if (awaitingStartupSuggestion) maybeShowStartupSuggestion();
             },
-            () => {
+            (err2) => {
+              logWarn('GPS', `Fallback coarse fix failed code=${err2?.code} (${err2?.message || ''})`);
               if (!silentStart) showToast('GPS timed out — check clear sky or Android Location');
             },
             { enableHighAccuracy: false, timeout: 10000, maximumAge: 120000 }
@@ -1001,7 +1049,10 @@ aboutModal.addEventListener('click', (e) => {
   if (e.target === aboutModal) closeAboutModal();
 });
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && isAboutOpen()) closeAboutModal();
+  if (e.key === 'Escape') {
+    if (!logsModal.classList.contains('hidden')) closeLogsModal();
+    else if (isAboutOpen()) closeAboutModal();
+  }
 });
 
 function showDownloadConfirm({
@@ -1092,6 +1143,21 @@ openPacksBtn.addEventListener('click', () => {
 // or when travelling via GPS into an uncached 1°x1° tile.
 async function promptLocationMapsSuggestion(reason = 'startup') {
   if (!datastoreReady || !datastore.catalog) return;
+  if (!hasLocation()) {
+    logInfo('UI', 'Startup suggestion with no GPS fix yet — offering browse / manual entry');
+    showDownloadConfirm({
+      title: 'Location Needed for Nearby Maps',
+      body: 'PeakMatcher does not have a GPS fix yet. Allow location access, enter coordinates manually in Settings, or browse worldwide regions to download offline terrain.',
+      confirmLabel: 'Browse Worldwide Regions',
+      altLabel: 'Enter Coordinates Manually',
+      browseLabel: 'Retry GPS Location',
+      cancelLabel: 'Dismiss',
+      onConfirm: () => packsPage.open('browse'),
+      onAlt: () => openSheet(),
+      onBrowse: () => requestGpsLocation(false),
+    });
+    return;
+  }
   const tid = tileIdForLatLon(state.lat, state.lon);
   lastAutoPromptTileId = tid;
 
@@ -1204,7 +1270,7 @@ async function maybeShowStartupSuggestion() {
 }
 
 function maybePromptAreaDownload(isManual = false) {
-  if (!datastoreReady || !datastore.catalog || awaitingStartupSuggestion) return;
+  if (!datastoreReady || !datastore.catalog || awaitingStartupSuggestion || !hasLocation()) return;
   const tid = tileIdForLatLon(state.lat, state.lon);
   // Always prompt when the user explicitly enters a new manual location; throttle GPS auto-prompts per tile
   if (!isManual && lastAutoPromptTileId === tid) return;
@@ -1333,6 +1399,7 @@ sheetCoordsBtn.addEventListener('click', () => {
   sheetCoordsMenu.classList.toggle('hidden');
 });
 sheetCopyBtn.addEventListener('click', () => {
+  if (!hasLocation()) return;
   copyCoordsToClipboard(state.lat, state.lon);
   sheetCoordsMenu.classList.add('hidden');
 });
@@ -1671,6 +1738,7 @@ coordGoBtn.addEventListener('click', () => {
   }
   stopGpsWatch();
   lastAutoPromptTileId = null; // allow fresh download prompt if this manual area isn't cached yet
+  logInfo('UI', `Manual point set: ${la.toFixed(5)}, ${lo.toFixed(5)}`);
   closeSheet();
   setLocation(la, lo, 'Manual Point', 'custom', null);
 });
@@ -1696,6 +1764,86 @@ eyeSlider.addEventListener('input', () => {
 eyeSlider.addEventListener('change', () => recomputeHorizon());
 resetSettingsBtn.addEventListener('click', resetAllSettings);
 
+// Copy diagnostic logs to clipboard (with manual-copy modal fallback if browser blocks clipboard)
+async function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* fallback below */ }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '0';
+  ta.style.left = '-9999px';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  } finally {
+    ta.remove();
+  }
+  return ok;
+}
+
+function closeLogsModal() {
+  logsModal.classList.add('hidden');
+}
+
+copyLogsBtn.addEventListener('click', async () => {
+  copyLogsBtn.disabled = true;
+  copyLogsBtn.textContent = 'Copying…';
+  try {
+    const report = await buildDiagnosticReport({
+      state,
+      compass,
+      datastore,
+      netInfo: getNetworkInfo(),
+      pinnedCount: pinnedMap.size,
+      rangeCounts: getRangeCounts(),
+    });
+    const copied = await copyTextToClipboard(report);
+    if (copied) {
+      showToast(`Copied diagnostic logs (${getLogCount()} events) — paste to share`);
+    } else {
+      logsTextarea.value = report;
+      logsModal.classList.remove('hidden');
+      setTimeout(() => {
+        logsTextarea.focus();
+        logsTextarea.select();
+      }, 40);
+    }
+  } catch (err) {
+    logError('UI', 'Copy logs failed', err);
+    showToast('Could not build logs: ' + err.message);
+  } finally {
+    copyLogsBtn.disabled = false;
+    copyLogsBtn.textContent = 'Copy Logs';
+  }
+});
+
+logsCopyRetryBtn.addEventListener('click', async () => {
+  const ok = await copyTextToClipboard(logsTextarea.value);
+  if (ok) {
+    closeLogsModal();
+    showToast('Copied diagnostic logs to clipboard');
+  } else {
+    logsTextarea.focus();
+    logsTextarea.select();
+    showToast('Long-press the highlighted text to copy');
+  }
+});
+logsCloseBtn.addEventListener('click', closeLogsModal);
+logsModal.addEventListener('click', (e) => {
+  if (e.target === logsModal) closeLogsModal();
+});
+
 // Chrome / Android native "Install app" prompt
 let deferredInstallPrompt = null;
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -1720,6 +1868,7 @@ installAppBtn.addEventListener('click', async () => {
 let lastCelestialUpdate = 0;
 let cachedCelestial = null;
 function getLiveCelestial() {
+  if (!hasLocation()) return null;
   const now = Date.now();
   if (
     !cachedCelestial ||
@@ -1755,16 +1904,20 @@ function renderLoop() {
 window.addEventListener('resize', () => renderer.resize());
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('./sw.js').catch((err) => {
-    console.warn('SW registration skipped:', err);
-  });
+  navigator.serviceWorker
+    .register('./sw.js')
+    .then((reg) => logInfo('SW', `Registered (scope=${reg.scope})`))
+    .catch((err) => {
+      console.warn('SW registration skipped:', err);
+    });
 }
 
 async function init() {
+  logInfo('INIT', `PeakMatcher ${APP_VERSION} starting (savedGps=${Boolean(savedGps)}, net=${getNetworkInfo().label})`);
   compass.setCalibrationOffset(initialSettings.calibrationOffsetDeg);
   syncSettingsControls();
-  latInput.value = state.lat.toFixed(5);
-  lonInput.value = state.lon.toFixed(5);
+  latInput.value = hasLocation() ? state.lat.toFixed(5) : '';
+  lonInput.value = hasLocation() ? state.lon.toFixed(5) : '';
   updateLocationHud();
   requestAnimationFrame(renderLoop);
 
@@ -1781,12 +1934,13 @@ async function init() {
     await datastore.init();
     datastoreReady = true;
     const sum = await datastore.getCacheSummary();
+    logInfo('INIT', `Datastore ready: tiles=${sum.cachedTiles}, packs=${sum.installedLeafCount}, outdated=${sum.outdatedLeafCount}, persisted=${sum.persisted}`);
 
     if (!sum.hasAnyData) {
       // Fresh startup with no offline terrain yet: wait briefly for GPS lock, then suggest packs for a 50-mile travel radius
       awaitingStartupSuggestion = true;
       showToast('Finding your location to suggest nearby offline maps…', true);
-      if (state.locationSource === 'gps') {
+      if (hasLocation() && state.locationSource === 'gps') {
         // Already have a GPS fix — suggest immediately
         await maybeShowStartupSuggestion();
       } else {
@@ -1795,8 +1949,10 @@ async function init() {
         }, 5500);
       }
     } else {
-      await syncWorkerPeaksForCurrentLocation(true);
-      await recomputeHorizon();
+      if (hasLocation()) {
+        await syncWorkerPeaksForCurrentLocation(true);
+        await recomputeHorizon();
+      }
       if (sum.outdatedLeafCount > 0) {
         showToast(
           `${sum.outdatedLeafCount} offline map update${sum.outdatedLeafCount === 1 ? '' : 's'} available — open Location → Manage Offline Maps`
@@ -1806,6 +1962,7 @@ async function init() {
 
     await refreshDatastoreUi();
   } catch (err) {
+    logError('INIT', 'Startup failed', err);
     console.error(err);
     showToast('Startup error: ' + err.message, true);
   }

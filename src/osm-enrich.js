@@ -1,6 +1,8 @@
 // Automatic Local OpenStreetMap Overpass Enrichment (tiny ~5–150 KB per 0.5° cell, cached permanently in IndexedDB)
 // Pulls local peaks, hills, capes, beaches, islands, forts, castles, lighthouses, viewpoints & villages
-// anywhere on Earth so every location gets the same rich landmark detail as our pre-baked Devon pack.
+// uniformly anywhere on Earth.
+
+import { logInfo, logWarn } from './logger.js';
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
@@ -17,11 +19,6 @@ export function osmCellForLatLon(lat, lon) {
   const minLon = Math.max(-180, +(cLon - 0.1).toFixed(2));
   const maxLon = Math.min(180, +(cLon + 0.6).toFixed(2));
   return { key, cLat, cLon, bbox: [minLat, minLon, maxLat, maxLon] };
-}
-
-// Devon & South West UK already has full pre-baked OSM + Wikipedia enrichment baked into its pack
-export function isPreEnrichedOsmArea(lat, lon) {
-  return lat >= 50.0 && lat <= 52.0 && lon >= -6.0 && lon <= -2.0;
 }
 
 function parseNumber(val, maxVal = 9000) {
@@ -171,13 +168,15 @@ export async function fetchLocalOsmPeaks(lat, lon) {
     `node["historic"~"^(fort|castle|ruins|monument|memorial)$"]["name"](${box});` +
     `way["historic"~"^(fort|castle)$"]["name"](${box});` +
     `node["man_made"~"^(lighthouse|breakwater|tower|beacon|cairn|windmill)$"]["name"](${box});` +
-    `way["man_made"="breakwater"]["name"](${box});` +
+    `way["man_made"~"^(lighthouse|breakwater)$"]["name"](${box});` +
+    `nwr["seamark:type"="light_major"]["name"](${box});` +
     `node["tourism"="viewpoint"]["name"](${box});` +
     `node["place"~"^(city|town|village)$"]["name"](${box});` +
     `);out center tags 1600;`;
 
   let lastErr = null;
   for (const endpoint of OVERPASS_ENDPOINTS) {
+    const t0 = performance.now();
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 14000) : null;
     try {
@@ -193,28 +192,48 @@ export async function fetchLocalOsmPeaks(lat, lon) {
       if (timer) clearTimeout(timer);
       if (!resp.ok) {
         lastErr = new Error(`Overpass HTTP ${resp.status}`);
+        logWarn('OSM', `${cell.key} failed on ${endpoint}: HTTP ${resp.status}`);
         continue;
       }
       const data = await resp.json();
       const rawEls = Array.isArray(data?.elements) ? data.elements : [];
 
+      const candidates = [];
+      for (let i = 0; i < rawEls.length; i++) {
+        const tup = classifyOsmElement(rawEls[i]);
+        if (tup) candidates.push(tup);
+      }
+      candidates.sort((a, b) => b[3] - a[3]);
+
       const terrain = [];
       const settlements = [];
       const seen = new Set();
+      const lighthouses = [];
 
-      for (let i = 0; i < rawEls.length; i++) {
-        const tup = classifyOsmElement(rawEls[i]);
-        if (!tup) continue;
+      for (let i = 0; i < candidates.length; i++) {
+        const tup = candidates[i];
         const norm = tup[5].toLowerCase().replace(/[^a-z0-9]/g, '');
         const dedupeKey = `${Math.round(tup[0] * 250)}:${Math.round(tup[1] * 250)}:${norm}`;
         if (seen.has(dedupeKey)) continue;
+        if (tup[6]?.s === 'lighthouse') {
+          let dupLh = false;
+          for (let j = 0; j < lighthouses.length; j++) {
+            const lh = lighthouses[j];
+            const dLat = (tup[0] - lh[0]) * 111.32;
+            const dLon = (tup[1] - lh[1]) * 111.32 * Math.cos((tup[0] * Math.PI) / 180);
+            if (dLat * dLat + dLon * dLon < 0.16) {
+              dupLh = true;
+              break;
+            }
+          }
+          if (dupLh) continue;
+          lighthouses.push(tup);
+        }
         seen.add(dedupeKey);
         if (tup[4] === 6) settlements.push(tup);
         else terrain.push(tup);
       }
 
-      terrain.sort((a, b) => b[3] - a[3]);
-      settlements.sort((a, b) => b[3] - a[3]);
       const peaks = [...terrain.slice(0, 950), ...settlements.slice(0, 180)];
       peaks.sort((a, b) => b[3] - a[3]);
 
@@ -227,10 +246,15 @@ export async function fetchLocalOsmPeaks(lat, lon) {
         peaks,
       };
       const buf = new TextEncoder().encode(JSON.stringify(payload)).buffer;
+      logInfo(
+        'OSM',
+        `Enriched ${cell.key}: ${peaks.length} landmarks (${Math.round(buf.byteLength / 1024)} KB, ${Math.round(performance.now() - t0)}ms)`
+      );
       return { cell, count: peaks.length, buffer: buf };
     } catch (err) {
       if (timer) clearTimeout(timer);
       lastErr = err;
+      logWarn('OSM', `${cell.key} error on ${endpoint}: ${err?.message || err}`);
     }
   }
   throw lastErr || new Error('OpenStreetMap Overpass unavailable');

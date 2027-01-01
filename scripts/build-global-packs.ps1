@@ -1,8 +1,7 @@
 ﻿# PeakMatcher Full Global Hierarchical Pack Builder (v4)
 # Generates complete global offline catalog (Continent -> Country -> Region/State -> Sub-region)
 # covering ALL countries worldwide from GeoNames allCountries.zip + countryInfo + admin1 + admin2,
-# preserving rich OSM + Wikipedia features for Devon & SW UK, and indexing ALL ~26,000 global
-# 1x1 deg 30m DEM tiles (local Copernicus PMD1 + AWS Open Data Skadi) with per-tile maxElevM
+# indexing ALL real land 1x1 deg 30m DEM tiles on AWS Open Data Skadi with per-tile maxElevM
 # for true two-height tall-mountain sightline halo calculations (up to 300 km).
 
 param(
@@ -14,7 +13,6 @@ $ErrorActionPreference = "Stop"
 
 $rootDir  = Split-Path -Parent $PSScriptRoot
 $dataDir  = Join-Path $rootDir "data"
-$demDir   = Join-Path $dataDir "dem"
 $packsDir = Join-Path $dataDir "packs"
 $rawDir   = Join-Path $env:TEMP "peakmatcher_raw_cache"
 
@@ -253,53 +251,6 @@ namespace PeakMatcherWorld {
                 }
             }
             return map;
-        }
-
-        // Preserve rich OSM + Wikipedia features for Devon & SW UK (Eddystone Lighthouse 49m, Breakwater, 2,500+ wiki descriptions)
-        static List<Feature> LoadExistingRichPeaks(string peaksGzPath) {
-            var list = new List<Feature>();
-            if (!File.Exists(peaksGzPath)) return list;
-            string json;
-            using (var fs = File.OpenRead(peaksGzPath))
-            using (var gz = new GZipStream(fs, CompressionMode.Decompress))
-            using (var sr = new StreamReader(gz, Encoding.UTF8)) {
-                json = sr.ReadToEnd();
-            }
-            var jss = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-            var root = jss.Deserialize<Dictionary<string, object>>(json);
-            if (!root.ContainsKey("peaks")) return list;
-            var arr = (System.Collections.ArrayList)root["peaks"];
-            foreach (System.Collections.ArrayList item in arr) {
-                if (item.Count < 6) continue;
-                var f = new Feature {
-                    Lat = Convert.ToDouble(item[0]),
-                    Lon = Convert.ToDouble(item[1]),
-                    Ele = Convert.ToInt32(item[2]),
-                    Imp = Convert.ToDouble(item[3]),
-                    Cat = Convert.ToInt32(item[4]),
-                    Name = Convert.ToString(item[5]),
-                    Country = "GB",
-                    Admin1 = "",
-                    IsOsm = true
-                };
-                if (item.Count >= 7) {
-                    var m = item[6] as Dictionary<string, object>;
-                    if (m != null) {
-                        if (m.ContainsKey("s")) f.Sub = Convert.ToString(m["s"]);
-                        if (m.ContainsKey("a")) f.Alt = Convert.ToString(m["a"]);
-                        if (m.ContainsKey("w")) f.Wiki = Convert.ToString(m["w"]);
-                        if (m.ContainsKey("d")) f.Desc = Convert.ToString(m["d"]);
-                        if (m.ContainsKey("b")) f.Built = Convert.ToString(m["b"]);
-                        if (m.ContainsKey("h")) f.Height = Convert.ToInt32(m["h"]);
-                        if (m.ContainsKey("p")) f.Pop = Convert.ToInt32(m["p"]);
-                        if (m.ContainsKey("o")) f.Op = Convert.ToString(m["o"]);
-                        if (m.ContainsKey("v")) f.Viewpoint = true;
-                    }
-                }
-                f.Admin1 = (f.Lat >= 51.35 && f.Lon <= -2.65) ? "WLS" : "ENG";
-                list.Add(f);
-            }
-            return list;
         }
 
         // Stream-parse ALL 12M+ lines of allCountries.zip in a single fast pass (~20s)
@@ -638,7 +589,6 @@ namespace PeakMatcherWorld {
             List<Feature> rawFeats,
             Dictionary<string, string> admin1Names,
             Dictionary<string, string> admin2Names,
-            Dictionary<string, long> localDemSizes,
             Dictionary<string, long> skadiSizes,
             Dictionary<string, int> globalTileMaxElev,
             Dictionary<string, long[]> catalogTiles,
@@ -683,7 +633,7 @@ namespace PeakMatcherWorld {
                 int lf = (int)Math.Floor(f.Lat);
                 int lof = (int)Math.Floor(f.Lon);
                 string tid = TileId(lf, lof);
-                if (localDemSizes.ContainsKey(tid) || skadiSizes.ContainsKey(tid)) {
+                if (skadiSizes.ContainsKey(tid)) {
                     tileSet.Add(tid);
                 }
             }
@@ -693,12 +643,8 @@ namespace PeakMatcherWorld {
             foreach (var tid in sortedTiles) {
                 int tMax = 0;
                 globalTileMaxElev.TryGetValue(tid, out tMax);
-                if (!catalogTiles.ContainsKey(tid)) {
-                    if (localDemSizes.ContainsKey(tid)) {
-                        catalogTiles[tid] = new long[] { localDemSizes[tid], 1, tMax };
-                    } else if (skadiSizes.ContainsKey(tid)) {
-                        catalogTiles[tid] = new long[] { skadiSizes[tid], 0, tMax };
-                    }
+                if (!catalogTiles.ContainsKey(tid) && skadiSizes.ContainsKey(tid)) {
+                    catalogTiles[tid] = new long[] { skadiSizes[tid], 0, tMax };
                 }
             }
 
@@ -768,20 +714,10 @@ namespace PeakMatcherWorld {
 
         public static string Run(string rootDir, string rawDir, string skadiCachePath) {
             string dataDir = Path.Combine(rootDir, "data");
-            string demDir = Path.Combine(dataDir, "dem");
             string packsDir = Path.Combine(dataDir, "packs");
-            string richPeaksPath = Path.Combine(dataDir, "peaks.json.gz");
             string version = DateTime.UtcNow.ToString("yyyyMMdd-HHmm");
 
             foreach (var old in Directory.GetFiles(packsDir, "*.json.gz")) File.Delete(old);
-
-            var localDemSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-            if (Directory.Exists(demDir)) {
-                foreach (var fp in Directory.GetFiles(demDir, "*.dem.gz")) {
-                    string tid = Path.GetFileName(fp).Replace(".dem.gz", "");
-                    localDemSizes[tid] = new FileInfo(fp).Length;
-                }
-            }
 
             var jss = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
             var skadiRaw = jss.Deserialize<Dictionary<string, object>>(File.ReadAllText(skadiCachePath, Encoding.UTF8));
@@ -791,25 +727,14 @@ namespace PeakMatcherWorld {
             var countriesMap = LoadCountries(Path.Combine(rawDir, "countryInfo.txt"));
             var admin1Names = LoadAdmin1(Path.Combine(rawDir, "admin1CodesASCII.txt"));
             var admin2Names = LoadAdmin2(Path.Combine(rawDir, "admin2Codes.txt"));
-            var richOsmPeaks = LoadExistingRichPeaks(richPeaksPath);
-            Console.WriteLine(string.Format("  Loaded {0} countries, {1} Admin1, {2} Admin2, {3} rich OSM SW UK peaks.",
-                countriesMap.Count, admin1Names.Count, admin2Names.Count, richOsmPeaks.Count));
+            Console.WriteLine(string.Format("  Loaded {0} countries, {1} Admin1, {2} Admin2.",
+                countriesMap.Count, admin1Names.Count, admin2Names.Count));
 
             var globalTileMaxElev = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var byCountry = ParseAllCountriesZip(Path.Combine(rawDir, "allCountries.zip"), countriesMap, globalTileMaxElev);
 
-            // Merge rich OSM SW UK peaks into GB
-            if (richOsmPeaks.Count > 0 && byCountry.ContainsKey("GB")) {
-                byCountry["GB"].AddRange(richOsmPeaks);
-                foreach (var f in richOsmPeaks) {
-                    string tid = TileId((int)Math.Floor(f.Lat), (int)Math.Floor(f.Lon));
-                    int cur;
-                    if (!globalTileMaxElev.TryGetValue(tid, out cur) || f.Ele > cur) globalTileMaxElev[tid] = f.Ele;
-                }
-            }
-
             // Index ONLY real land DEM tiles (skips ~45,000 AWS Skadi mid-ocean seafloor bathymetry tiles!):
-            // Keep any tile with GeoNames land features, local Copernicus tiles, or adjacent high-mountain gap tiles (>4.5 MB next to >=800m land)
+            // Keep any tile with GeoNames land features, or adjacent high-mountain gap tiles (>4.5 MB next to >=800m land)
             var catalogTiles = new Dictionary<string, long[]>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in skadiSizes) {
                 int tMax = 0;
@@ -832,10 +757,6 @@ namespace PeakMatcherWorld {
                     }
                     if (nearMountain) catalogTiles[kv.Key] = new long[] { kv.Value, 0, 500 };
                 }
-            }
-            foreach (var kv in localDemSizes) {
-                int tMax = 0; globalTileMaxElev.TryGetValue(kv.Key, out tMax);
-                catalogTiles[kv.Key] = new long[] { kv.Value, 1, tMax };
             }
 
             var templates = BuildSubRegionTemplates();
@@ -906,7 +827,7 @@ namespace PeakMatcherWorld {
 
                 // Small country (<= 10 tiles): single crisp leaf pack right under Continent!
                 if (countryTiles.Count <= 10 && !templates.Keys.Any(k => k.StartsWith(cc + "."))) {
-                    var leaf = BuildLeafPack(cSlug, cm.Name, "country", cm.Name, aliasKw, feats, admin1Names, admin2Names, localDemSizes, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, true);
+                    var leaf = BuildLeafPack(cSlug, cm.Name, "country", cm.Name, aliasKw, feats, admin1Names, admin2Names, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, true);
                     if (leaf != null) {
                         leaf.code = cc;
                         continentNodes[cm.Continent].children.Add(leaf);
@@ -962,7 +883,7 @@ namespace PeakMatcherWorld {
                         buckets = finer;
                     }
                     foreach (var b in buckets) {
-                        var leaf = BuildLeafPack(cSlug + "-" + b.Item1, b.Item2, "region", b.Item2, cm.Name, b.Item3, admin1Names, admin2Names, localDemSizes, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, true);
+                        var leaf = BuildLeafPack(cSlug + "-" + b.Item1, b.Item2, "region", b.Item2, cm.Name, b.Item3, admin1Names, admin2Names, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, true);
                         if (leaf != null) {
                             countryNode.children.Add(leaf);
                             totalPacks++; totalPeaksBytes += leaf.peaksBytes; totalPeaksCount += leaf.peaksCount;
@@ -993,25 +914,25 @@ namespace PeakMatcherWorld {
                         if (templates.TryGetValue(a1Key, out customSubs)) {
                             if (customSubs.Count == 1) {
                                 var sp = customSubs[0];
-                                var leaf = BuildLeafPack(a1Slug, a1Name, "region", sp.Desc, sp.ExtraKeywords, a1Feats, admin1Names, admin2Names, localDemSizes, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, false);
+                                var leaf = BuildLeafPack(a1Slug, a1Name, "region", sp.Desc, sp.ExtraKeywords, a1Feats, admin1Names, admin2Names, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, false);
                                 if (leaf != null) { countryNode.children.Add(leaf); totalPacks++; totalPeaksBytes += leaf.peaksBytes; totalPeaksCount += leaf.peaksCount; }
                             } else {
                                 var regionNode = new PackNode { id = a1Slug, name = a1Name, level = "region", children = new List<PackNode>() };
                                 foreach (var sp in customSubs) {
                                     var subFeats = a1Feats.Where(f => f.Lat >= sp.MinLat && f.Lat <= sp.MaxLat && f.Lon >= sp.MinLon && f.Lon <= sp.MaxLon).ToList();
-                                    var leaf = BuildLeafPack(a1Slug + "-" + sp.Id, sp.Name, "subregion", sp.Desc, sp.ExtraKeywords, subFeats, admin1Names, admin2Names, localDemSizes, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, false);
+                                    var leaf = BuildLeafPack(a1Slug + "-" + sp.Id, sp.Name, "subregion", sp.Desc, sp.ExtraKeywords, subFeats, admin1Names, admin2Names, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, false);
                                     if (leaf != null) { regionNode.children.Add(leaf); totalPacks++; totalPeaksBytes += leaf.peaksBytes; totalPeaksCount += leaf.peaksCount; }
                                 }
                                 if (regionNode.children.Count > 0) countryNode.children.Add(regionNode);
                             }
                         } else if (a1Tiles.Count <= 14) {
-                            var leaf = BuildLeafPack(a1Slug, a1Name, "region", a1Name + ", " + cm.Name, a1Name, a1Feats, admin1Names, admin2Names, localDemSizes, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, false);
+                            var leaf = BuildLeafPack(a1Slug, a1Name, "region", a1Name + ", " + cm.Name, a1Name, a1Feats, admin1Names, admin2Names, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, false);
                             if (leaf != null) { countryNode.children.Add(leaf); totalPacks++; totalPeaksBytes += leaf.peaksBytes; totalPeaksCount += leaf.peaksCount; }
                         } else {
                             var regionNode = new PackNode { id = a1Slug, name = a1Name, level = "region", children = new List<PackNode>() };
                             var buckets = SplitGeoBuckets(a1Feats, a1Name, a1Tiles.Count);
                             foreach (var b in buckets) {
-                                var leaf = BuildLeafPack(a1Slug + "-" + b.Item1, b.Item2, "subregion", b.Item2 + " (" + cm.Name + ")", a1Name, b.Item3, admin1Names, admin2Names, localDemSizes, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, false);
+                                var leaf = BuildLeafPack(a1Slug + "-" + b.Item1, b.Item2, "subregion", b.Item2 + " (" + cm.Name + ")", a1Name, b.Item3, admin1Names, admin2Names, skadiSizes, globalTileMaxElev, catalogTiles, packsDir, version, usedPackIds, false);
                                 if (leaf != null) { regionNode.children.Add(leaf); totalPacks++; totalPeaksBytes += leaf.peaksBytes; totalPeaksCount += leaf.peaksCount; }
                             }
                             if (regionNode.children.Count == 1) {
@@ -1042,7 +963,6 @@ namespace PeakMatcherWorld {
                 { "generatedUtc", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") },
                 { "v", version },
                 { "skadiBaseUrl", "https://elevation-tiles-prod.s3.amazonaws.com/skadi" },
-                { "localDemBaseUrl", "./data/dem" },
                 { "tiles", catalogTiles },
                 { "tree", tree }
             };

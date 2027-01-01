@@ -2,15 +2,15 @@
 // Uses full 3D Tait-Bryan Z-X'-Y'' rotation matrix so holding the phone upright
 // avoids gimbal lock, with circular exponential smoothing and declination correction.
 
+import { logInfo, logWarn } from './logger.js';
+
 const DEG = Math.PI / 180;
 const RAD = 180 / Math.PI;
 
 // Lightweight offline magnetic declination approximation (degrees East of True North)
-// Accurate to ~1-2° globally for 2025-2027 (e.g. Devon UK ~ -1.3°; East UK ~ +0.5°).
-// Fine-tuning via drag calibration handles any residual magnetometer offset.
+// Accurate to ~1-2° globally for 2025-2027. Fine-tuning via drag calibration handles residual offset.
 export function estimateDeclinationDeg(lat, lon) {
   // Simple dipole model centered on 2026 geomagnetic north pole (~80.8°N, -72.8°W)
-  // blended with UK/Europe local adjustment
   const poleLat = 80.8 * DEG;
   const poleLon = -72.8 * DEG;
   const phi = lat * DEG;
@@ -20,7 +20,7 @@ export function estimateDeclinationDeg(lat, lon) {
   const x = Math.cos(phi) * Math.sin(poleLat) - Math.sin(phi) * Math.cos(poleLat) * Math.cos(dLam);
   let decl = Math.atan2(y, x) * RAD;
 
-  // Regional accuracy refinement for UK & Western Europe (2026 WMM: Devon ≈ -1.2°, London ≈ +0.7°, Scotland ≈ -2.0°)
+  // Regional WMM refinement for Western Europe (48..62°N, -11..3°E)
   if (lat >= 48 && lat <= 62 && lon >= -11 && lon <= 3) {
     decl = -1.2 + (lon - (-4.0)) * 0.48 - (lat - 50.6) * 0.12;
   }
@@ -33,8 +33,9 @@ export class CompassController {
     this.onStatus = onStatus;
     this.active = false;
     this.source = 'none';
-    this.declinationDeg = -1.2;
+    this.declinationDeg = 0;
     this.calibrationOffsetDeg = 0;
+    this._loggedFirstFix = false;
 
     // Circular smoothed heading (unit vector) & pitch
     this.sinH = null;
@@ -90,17 +91,21 @@ export class CompassController {
     this.sinH = null;
     this.cosH = null;
     this.lastEventTime = 0;
+    this._loggedFirstFix = false;
 
+    const hasAbs = 'ondeviceorientationabsolute' in window;
     // Android Chrome prefers 'deviceorientationabsolute' for earth-referenced North
-    if ('ondeviceorientationabsolute' in window) {
+    if (hasAbs) {
       window.addEventListener('deviceorientationabsolute', this._boundAbsolute, true);
     }
     window.addEventListener('deviceorientation', this._boundFallback, true);
+    logInfo('COMPASS', `Started listeners (hasAbsolute=${hasAbs})`);
     this.onStatus?.('Listening to compass…');
 
     // Warn if desktop / no sensor data arrives within 1.8s
     setTimeout(() => {
       if (this.active && this.lastEventTime === 0) {
+        logWarn('COMPASS', 'No orientation sensor events received after 1.8s');
         this.onStatus?.('No compass data (use drag to pan, or open on Android over HTTPS)');
       }
     }, 1800);
@@ -176,6 +181,10 @@ export class CompassController {
 
     this.lastEventTime = performance.now();
     this.rawHeadingDeg = headingDeg;
+    if (!this._loggedFirstFix) {
+      this._loggedFirstFix = true;
+      logInfo('COMPASS', `First heading received: ${headingDeg.toFixed(1)}° (source=${this.source}, abs=${this.isAbsolute}, decl=${this.declinationDeg.toFixed(1)}°)`);
+    }
 
     // Circular exponential low-pass smoothing (eliminates jitter & 359°->0° wrap snaps)
     const rad = headingDeg * DEG;

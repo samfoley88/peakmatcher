@@ -1,8 +1,10 @@
 // Global Multi-Pack Offline IndexedDB Datastore (v3)
 // - Supports 3-level hierarchy: Country -> Nation/State/Province -> Sub-region
 // - Supports download, update, and removal at ANY hierarchy level OR by X-mile radius around observer
-// - Shares deduplicated 1°x1° DEM tiles across packs (local Copernicus PMD1 + AWS Open Data Skadi 30m HGT)
+// - Shares deduplicated 1°x1° DEM tiles across packs (AWS Open Data Skadi 30m HGT worldwide)
 // - Detects Wi-Fi vs Mobile Data & never silently downloads tiles over cellular
+
+import { logInfo, logWarn } from './logger.js';
 
 const DB_NAME = 'peakmatcher-offline-v1';
 const DB_VERSION = 1;
@@ -338,13 +340,16 @@ export class OfflineDatastore {
   async init() {
     this.db = await openDb();
     try {
-      return await this._fetchCatalogNetwork();
-    } catch {
-      // Offline or timed out — use cached catalog in IndexedDB
+      const cat = await this._fetchCatalogNetwork();
+      logInfo('DATA', `Loaded live catalog v=${cat.v} (${this.tileIndex.length} tiles, ${this.leafPacks.length} packs)`);
+      return cat;
+    } catch (err) {
+      logWarn('DATA', `Live catalog fetch skipped/failed (${err?.message || err}); falling back to cache`);
     }
     const cached = await idbGet(this.db, 'meta', 'catalog');
     if (cached) {
       this._indexCatalog(cached);
+      logInfo('DATA', `Loaded cached catalog v=${cached.v} (${this.tileIndex.length} tiles, ${this.leafPacks.length} packs)`);
       return cached;
     }
     throw new Error('Offline catalog not cached yet. Connect briefly to load the region directory.');
@@ -855,10 +860,6 @@ export class OfflineDatastore {
   }
 
   _tileUrl(tileId) {
-    const info = this.catalog?.tiles?.[tileId];
-    if (info && info[1] === 1) {
-      return `${this.catalog.localDemBaseUrl || './data/dem'}/${tileId}.dem.gz`;
-    }
     const parsed = parseTileId(tileId);
     const base = this.catalog?.skadiBaseUrl || 'https://elevation-tiles-prod.s3.amazonaws.com/skadi';
     return `${base}/${parsed.band}/${tileId}.hgt.gz`;
@@ -928,6 +929,7 @@ export class OfflineDatastore {
     };
 
     const packVersions = { ...inst.packVersions };
+    logInfo('DOWNLOAD', `Starting "${label}": ${packsToFetch.length} packs, ${tilesToFetch.length} tiles (${formatBytesMb(totalToFetch)})`);
 
     for (const lp of packsToFetch) {
       if (abortSignal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
@@ -943,6 +945,7 @@ export class OfflineDatastore {
         report(`Saved ${lp.name} features`);
       } catch (err) {
         if (err?.name === 'AbortError') throw err;
+        logWarn('DOWNLOAD', `Pack failed: ${lp.id} (${err?.message || err})`);
         failedItems.push({ kind: 'pack', id: lp.id, name: lp.name, error: err?.message || String(err) });
       }
     }
@@ -950,8 +953,7 @@ export class OfflineDatastore {
     for (const tid of tilesToFetch) {
       if (abortSignal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
       const expectedBytes = tiles[tid]?.[0] || 0;
-      const sourceTag = tiles[tid]?.[1] === 1 ? 'Copernicus' : '30m DEM';
-      report(`Terrain ${tid} (${formatBytesMb(expectedBytes)} · ${sourceTag})`);
+      report(`Terrain ${tid} (${formatBytesMb(expectedBytes)} · 30m DEM)`);
       try {
         const resp = await fetchWithRetry(this._tileUrl(tid), { signal: abortSignal }, 2);
         const buf = await resp.arrayBuffer();
@@ -961,6 +963,7 @@ export class OfflineDatastore {
         report(`Cached ${tid} (${doneItems}/${totalItems})`);
       } catch (err) {
         if (err?.name === 'AbortError') throw err;
+        logWarn('DOWNLOAD', `Tile failed: ${tid} (${this._tileUrl(tid)}): ${err?.message || err}`);
         failedItems.push({ kind: 'tile', id: tid, name: tid, error: err?.message || String(err) });
       }
     }
@@ -969,6 +972,7 @@ export class OfflineDatastore {
       try { await navigator.storage.persist(); } catch { /* ignore */ }
     }
 
+    logInfo('DOWNLOAD', `Finished "${label}": ok=${doneItems}/${totalItems}, failed=${failedItems.length}`);
     report(failedItems.length > 0 ? `Completed with ${failedItems.length} failed` : `${label} ready offline`);
     return { summary: await this.getCacheSummary(), failedItems };
   }
@@ -1032,6 +1036,31 @@ export class OfflineDatastore {
     const cells = (await idbGet(this.db, 'meta', 'osmCells')) || {};
     cells[cellKey] = { bbox, count, savedAt: Date.now() };
     await idbPut(this.db, 'meta', 'osmCells', cells);
+  }
+
+  async getDiagnostics() {
+    if (!this.db) {
+      return { catalogVersion: '', cachedBytes: 0, persisted: false, tileIds: [], installedPacks: [], osmCells: [] };
+    }
+    const inst = await this.getInstalledState();
+    const sum = await this.getCacheSummary();
+    const osmMap = (await idbGet(this.db, 'meta', 'osmCells')) || {};
+    const installedPacks = [];
+    for (const lp of this.leafPacks) {
+      if (inst.peakKeys.has(lp.id)) {
+        const v = inst.packVersions[lp.id] || '?';
+        installedPacks.push(`${lp.id}@${v}`);
+      }
+    }
+    const osmCells = Object.entries(osmMap).map(([k, v]) => `${k}(${v?.count ?? '?'})`);
+    return {
+      catalogVersion: sum.catalogVersion,
+      cachedBytes: sum.cachedBytes,
+      persisted: sum.persisted,
+      tileIds: [...inst.demSet].sort(),
+      installedPacks,
+      osmCells,
+    };
   }
 
   // Returns ONLY cached DEM tile requests within observer's 300 km sightline range,

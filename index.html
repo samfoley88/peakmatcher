@@ -173,8 +173,11 @@
         </label>
         <div class="btn-row" style="margin-top:8px">
           <button id="reset-settings-btn" class="btn" type="button">Reset Settings</button>
-          <button id="sheet-about-btn" class="btn" type="button">About</button>
           <button id="install-app-btn" class="btn primary hidden" type="button">Install App</button>
+        </div>
+        <div class="btn-row" style="margin-top:8px">
+          <button id="sheet-about-btn" class="btn" type="button">About</button>
+          <button id="copy-logs-btn" class="btn" type="button">Copy Logs</button>
         </div>
 
         <div class="section-label">Offline Maps &amp; Packs</div>
@@ -193,8 +196,8 @@
         </div>
 
         <p class="attribution">
-          Elevation: Copernicus DEM GLO-30 (ESA / Airbus) &amp; AWS Open Data Terrain Tiles (30m).<br />
-          Features: © OpenStreetMap contributors (ODbL), GeoNames (CC BY 4.0) &amp; Wikipedia/Wikidata (CC BY-SA 4.0).<br />
+          Elevation: AWS Open Data Terrain Tiles (30m SRTM / ALOS / GMTED).<br />
+          Features: © OpenStreetMap contributors (ODbL) &amp; GeoNames (CC BY 4.0).<br />
           Tip: Align the Sun ☀ or Moon ☾ on the compass ribbon by dragging left/right while Compass is on.
         </p>
       </div>
@@ -279,6 +282,19 @@
         </p>
         <div class="modal-actions">
           <button id="about-close-btn" class="btn primary" type="button">Got it</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Fallback Manual Copy Modal (only shown if browser blocks automatic clipboard write) -->
+    <div id="logs-modal" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="logs-modal-title" style="align-items:center;padding:18px;z-index:85">
+      <div class="modal-card">
+        <h3 id="logs-modal-title" class="modal-title">Diagnostic Logs</h3>
+        <p class="modal-body" style="margin-bottom:8px">Select and copy the text below to send for troubleshooting:</p>
+        <textarea id="logs-textarea" class="logs-textarea" readonly spellcheck="false"></textarea>
+        <div class="modal-actions" style="margin-top:10px">
+          <button id="logs-copy-retry-btn" class="btn primary" type="button">Copy to Clipboard</button>
+          <button id="logs-close-btn" class="btn" type="button">Close</button>
         </div>
       </div>
     </div>

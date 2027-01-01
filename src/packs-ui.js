@@ -7,6 +7,7 @@
 //  - Mobile-data & large-download size warnings + live cancellable progress
 
 import { getNetworkInfo, formatBytesMb } from './datastore.js';
+import { logInfo, logWarn } from './logger.js';
 
 const RADIUS_STEPS_MI = [10, 25, 50, 75, 100, 150];
 const RADIUS_STEPS_KM = [15, 40, 80, 120, 160, 240];
@@ -82,6 +83,7 @@ export class PacksPageController {
         confirmLabel: 'Clear Offline Data',
         cancelLabel: 'Cancel',
         onConfirm: async () => {
+          logInfo('PACKS', 'Clearing all offline data');
           await this.datastore.clearAllOfflineData();
           await this.render();
           await this.onDataChanged();
@@ -258,6 +260,7 @@ export class PacksPageController {
       );
       if (res?.failedItems?.length > 0) {
         const names = res.failedItems.slice(0, 3).map((x) => `${x.name} (${x.error})`).join(', ');
+        logWarn('PACKS', `Download incomplete for "${label}": ${res.failedItems.length} failed (${names})`);
         this.errorBannerText.textContent = `${res.failedItems.length} item${res.failedItems.length === 1 ? '' : 's'} failed: ${names}. Tap Download again to retry.`;
         this.errorBanner.classList.remove('hidden');
         this.showToast(`Download incomplete (${res.failedItems.length} failed)`);
@@ -266,8 +269,10 @@ export class PacksPageController {
       }
     } catch (err) {
       if (err?.name === 'AbortError') {
+        logInfo('PACKS', `Download cancelled: "${label}"`);
         this.showToast('Download cancelled (completed tiles were kept)');
       } else {
+        logWarn('PACKS', `Download failed for "${label}": ${err?.message || err}`);
         this.errorBannerText.textContent = 'Download failed: ' + err.message;
         this.errorBanner.classList.remove('hidden');
         this.showToast('Download failed: ' + err.message);
@@ -366,6 +371,32 @@ export class PacksPageController {
 
   _renderNearMe() {
     const appState = this.getState();
+    const hasLoc = typeof appState.lat === 'number' && typeof appState.lon === 'number' && Number.isFinite(appState.lat) && Number.isFinite(appState.lon);
+    if (!hasLoc) {
+      this.contentEl.innerHTML = '';
+      const card = document.createElement('div');
+      card.className = 'packs-radius-card';
+      card.innerHTML =
+        `<div><strong>Waiting for Location</strong>` +
+        `<div class="pack-desc" style="margin-top:4px">Allow GPS location or enter manual coordinates in Settings to download maps around you — or browse all countries and regions worldwide.</div></div>`;
+      const btnRow = document.createElement('div');
+      btnRow.className = 'pack-actions';
+      btnRow.style.marginTop = '10px';
+      const browseBtn = document.createElement('button');
+      browseBtn.type = 'button';
+      browseBtn.className = 'pack-btn primary';
+      browseBtn.textContent = 'Browse Worldwide Regions';
+      browseBtn.addEventListener('click', () => {
+        this.activeTab = 'browse';
+        this.browseStack = [];
+        this.render();
+      });
+      btnRow.appendChild(browseBtn);
+      card.appendChild(btnRow);
+      this.contentEl.appendChild(card);
+      return;
+    }
+
     const isMi = appState.distUnit === 'mi';
     const steps = isMi ? RADIUS_STEPS_MI : RADIUS_STEPS_KM;
     const stepVal = steps[this.radiusStepIdx] ?? steps[2];
