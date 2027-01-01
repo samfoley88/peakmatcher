@@ -1,4 +1,4 @@
-const CACHE_NAME = 'peakmatcher-shell-v29';
+const CACHE_NAME = 'peakmatcher-shell-v30';
 const SHELL_ASSETS = [
   './',
   './index.html',

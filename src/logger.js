@@ -2,7 +2,7 @@
 // Keeps an in-memory ring buffer (300 entries) + small localStorage tail (60 entries across reloads)
 // and builds a single plain-text report ready for one-tap clipboard copy.
 
-export const APP_VERSION = 'v29';
+export const APP_VERSION = 'v30';
 
 const LOG_STORAGE_KEY = 'peakmatcher-logs-v1';
 const MAX_MEM_ENTRIES = 300;

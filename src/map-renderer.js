@@ -259,7 +259,7 @@ export class TopDownMapRenderer {
       centerLat: this.viewLat,
       centerLon: this.viewLon,
       radiusM,
-      sizePx: 512,
+      sizePx: 768,
       theme: this.themeName,
     };
   }
@@ -482,7 +482,7 @@ export class TopDownMapRenderer {
     const overlaps = (b) =>
       b && b[2] >= vMinLat && b[0] <= vMaxLat && b[3] >= vMinLon && b[1] <= vMaxLon;
 
-    // 2a. Filled lakes & reservoirs first
+    // 2a. Filled lakes & reservoirs with smooth quadratic curves
     ctx.fillStyle = theme.waterFill;
     ctx.strokeStyle = theme.waterStroke;
     ctx.lineWidth = 1;
@@ -492,12 +492,17 @@ export class TopDownMapRenderer {
       for (let i = 0; i < lakes.length; i++) {
         const [, bbox, coords] = lakes[i];
         if (!overlaps(bbox) || !coords || coords.length < 6) continue;
+        const nPts = coords.length >> 1;
+        const pts = new Array(nPts);
+        for (let k = 0; k < nPts; k++) pts[k] = toScreen(coords[k * 2], coords[k * 2 + 1]);
         ctx.beginPath();
-        const p0 = toScreen(coords[0], coords[1]);
-        ctx.moveTo(p0.x, p0.y);
-        for (let k = 2; k < coords.length; k += 2) {
-          const pk = toScreen(coords[k], coords[k + 1]);
-          ctx.lineTo(pk.x, pk.y);
+        const firstMidX = (pts[nPts - 1].x + pts[0].x) * 0.5;
+        const firstMidY = (pts[nPts - 1].y + pts[0].y) * 0.5;
+        ctx.moveTo(firstMidX, firstMidY);
+        for (let k = 0; k < nPts; k++) {
+          const cur = pts[k];
+          const nxt = pts[(k + 1) % nPts];
+          ctx.quadraticCurveTo(cur.x, cur.y, (cur.x + nxt.x) * 0.5, (cur.y + nxt.y) * 0.5);
         }
         ctx.closePath();
         ctx.fill();
@@ -505,7 +510,7 @@ export class TopDownMapRenderer {
       }
     }
 
-    // 2b. Rivers (global major rivers, then crisp local OSM rivers)
+    // 2b. Rivers (global major rivers, then crisp local OSM rivers) with smooth midpoint Bézier curves
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     const labeledRivers = new Set();
@@ -520,23 +525,29 @@ export class TopDownMapRenderer {
       for (let i = 0; i < rivers.length; i++) {
         const [name, bbox, coords] = rivers[i];
         if (!overlaps(bbox) || !coords || coords.length < 4) continue;
-        ctx.beginPath();
-        const p0 = toScreen(coords[0], coords[1]);
-        ctx.moveTo(p0.x, p0.y);
-        let prevX = p0.x, prevY = p0.y;
+        const nPts = coords.length >> 1;
+        const pts = new Array(nPts);
         let pxLen = 0;
-        for (let k = 2; k < coords.length; k += 2) {
-          const pk = toScreen(coords[k], coords[k + 1]);
-          ctx.lineTo(pk.x, pk.y);
-          pxLen += Math.hypot(pk.x - prevX, pk.y - prevY);
-          prevX = pk.x;
-          prevY = pk.y;
+        for (let k = 0; k < nPts; k++) {
+          pts[k] = toScreen(coords[k * 2], coords[k * 2 + 1]);
+          if (k > 0) pxLen += Math.hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y);
+        }
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        if (nPts === 2) {
+          ctx.lineTo(pts[1].x, pts[1].y);
+        } else {
+          for (let k = 1; k < nPts - 1; k++) {
+            const mx = (pts[k].x + pts[k + 1].x) * 0.5;
+            const my = (pts[k].y + pts[k + 1].y) * 0.5;
+            ctx.quadraticCurveTo(pts[k].x, pts[k].y, mx, my);
+          }
+          ctx.lineTo(pts[nPts - 1].x, pts[nPts - 1].y);
         }
         ctx.stroke();
 
         if (name && pxLen > 65 && !labeledRivers.has(name) && labelCandidates.length < 10) {
-          const midIdx = Math.floor(coords.length / 4) * 2;
-          const pm = toScreen(coords[midIdx], coords[midIdx + 1]);
+          const pm = pts[nPts >> 1];
           if (pm.x > 40 && pm.x < W - 40 && pm.y > 95 && pm.y < H - 120) {
             labeledRivers.add(name);
             labelCandidates.push({ name, x: pm.x, y: pm.y, len: pxLen });
